@@ -1,6 +1,6 @@
 // Package calendar implements typed civil/instant/zoned/floating time values,
-// host-bounded RFC 5545 recurrence expansion, and instance/following/series
-// edit semantics (CAL-001..CAL-018).
+// DST gap and fold disambiguation, host-bounded RFC 5545 recurrence expansion,
+// and instance/following/series edit semantics (CAL-001..CAL-018).
 package calendar
 
 import (
@@ -19,6 +19,7 @@ const (
 	MaxUnfoldedPropertyLen = 64 * 1024
 	MaxReturnedOccurrences = 5000
 	MaxExpansionDays       = 366
+	TZDataReferenceVersion = "iana-tzdata-2026a"
 )
 
 // TimeKind preserves the four distinct calendar value representations (CAL-002).
@@ -37,11 +38,14 @@ type TimeValue struct {
 	Value           string   `json:"value"`                      // YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS or RFC3339
 	Zone            string   `json:"zone,omitempty"`             // Required for KindZoned
 	AmbiguityChoice string   `json:"ambiguity_choice,omitempty"` // "earlier" | "later" for DST folds
+	TZDataVersion   string   `json:"tzdata_version,omitempty"`
 	Provenance      string   `json:"provenance,omitempty"`
 }
 
-// ResolveInstant resolves a concrete instant for conflict checking. Floating values
-// refuse automatic conflict-free placement until a zone is chosen (CAL-002).
+// ResolveInstant resolves a concrete instant for conflict checking.
+// - Floating values refuse automatic conflict-free placement until a zone is chosen (CAL-002).
+// - Nonexistent DST gap times return invalid_local_time (CAL-003).
+// - Ambiguous DST fold times require an explicit "earlier" or "later" AmbiguityChoice (CAL-003).
 func (tv TimeValue) ResolveInstant() (time.Time, error) {
 	switch tv.Kind {
 	case KindInstant:
@@ -64,21 +68,41 @@ func (tv TimeValue) ResolveInstant() (time.Time, error) {
 		if err != nil {
 			return time.Time{}, domain.NewFieldError(domain.ErrInvalidLocalTime, "zone", fmt.Sprintf("unknown IANA timezone %q", tv.Zone))
 		}
-		t, err := time.ParseInLocation("2006-01-02T15:04", tv.Value, loc)
+		layoutUsed := "2006-01-02T15:04"
+		t, err := time.ParseInLocation(layoutUsed, tv.Value, loc)
 		if err != nil {
-			t, err = time.ParseInLocation("2006-01-02T15:04:05", tv.Value, loc)
+			layoutUsed = "2006-01-02T15:04:05"
+			t, err = time.ParseInLocation(layoutUsed, tv.Value, loc)
 			if err != nil {
 				return time.Time{}, domain.NewFieldError(domain.ErrInvalidLocalTime, "value", "invalid local wall time")
 			}
 		}
-		// Detect nonexistent DST gap times: Format back in loc must match input wall clock
-		formatted := t.In(loc).Format("2006-01-02T15:04")
-		prefix := tv.Value
-		if len(prefix) > 16 {
-			prefix = prefix[:16]
+		// Detect nonexistent DST spring-forward gap: wall clock formatted back in loc differs
+		if t.In(loc).Format(layoutUsed) != tv.Value {
+			return time.Time{}, domain.NewFieldError(domain.ErrInvalidLocalTime, "value", "nonexistent local time during DST spring-forward gap")
 		}
-		if formatted != prefix {
-			return time.Time{}, domain.NewFieldError(domain.ErrInvalidLocalTime, "value", "nonexistent local time during DST transition")
+		// Detect ambiguous DST fall-back fold: probe +/- 1h..2h in UTC to see if another distinct instant formats to the exact same local wall clock
+		var matchingInstants []time.Time
+		seenUnix := make(map[int64]bool)
+		for _, delta := range []time.Duration{-2 * time.Hour, -1 * time.Hour, 0, 1 * time.Hour, 2 * time.Hour} {
+			cand := t.UTC().Add(delta).In(loc)
+			if cand.Format(layoutUsed) == tv.Value && !seenUnix[cand.Unix()] {
+				seenUnix[cand.Unix()] = true
+				matchingInstants = append(matchingInstants, cand)
+			}
+		}
+		if len(matchingInstants) > 1 {
+			sort.Slice(matchingInstants, func(i, j int) bool {
+				return matchingInstants[i].Before(matchingInstants[j])
+			})
+			switch tv.AmbiguityChoice {
+			case "earlier":
+				return matchingInstants[0], nil
+			case "later":
+				return matchingInstants[len(matchingInstants)-1], nil
+			default:
+				return time.Time{}, domain.NewFieldError(domain.ErrInvalidLocalTime, "ambiguity_choice", "ambiguous repeated local time during DST fold requires ambiguity_choice = earlier or later")
+			}
 		}
 		return t, nil
 	case KindFloating:
@@ -114,6 +138,8 @@ type RecurrenceRule struct {
 	Interval   int               `json:"interval"` // >= 1
 	Count      int               `json:"count,omitempty"`
 	UntilDate  string            `json:"until_date,omitempty"` // YYYY-MM-DD; Count and UntilDate cannot both appear
+	ByWeekday  []time.Weekday    `json:"by_weekday,omitempty"`
+	Additions  []string          `json:"additions,omitempty"`  // explicit RDATE YYYY-MM-DD additions
 	Exclusions map[string]bool   `json:"exclusions,omitempty"` // tombstoned occurrence keys (CAL-004)
 	Overrides  map[string]string `json:"overrides,omitempty"`  // occurrenceKey -> moved start ISO
 }
@@ -175,7 +201,13 @@ func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart,
 		hasUntil = true
 	}
 
+	weekdayFilter := make(map[time.Weekday]bool, len(rule.ByWeekday))
+	for _, wd := range rule.ByWeekday {
+		weekdayFilter[wd] = true
+	}
+
 	out := make([]ExpandedOccurrence, 0, 32)
+	seenKeys := make(map[string]bool)
 	curr := anchor
 	generated := 0
 	for {
@@ -188,38 +220,59 @@ func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart,
 		if curr.After(we) {
 			break
 		}
-		generated++
-		key := curr.Format("2006-01-02")
-		if !rule.Exclusions[key] {
-			effective := key
-			overridden := false
-			if ov, ok := rule.Overrides[key]; ok {
-				effective = ov
-				overridden = true
-			}
-			effTime, parseErr := time.Parse("2006-01-02", effective[:10])
-			if parseErr == nil && !effTime.Before(ws) && !effTime.After(we) {
-				if len(out) >= MaxReturnedOccurrences {
-					return out, domain.NewError(domain.ErrResourceLimit, "query exceeded 5000 returned occurrences ceiling")
+		if len(weekdayFilter) == 0 || weekdayFilter[curr.Weekday()] {
+			generated++
+			key := curr.Format("2006-01-02")
+			seenKeys[key] = true
+			if !rule.Exclusions[key] {
+				effective := key
+				overridden := false
+				if ov, ok := rule.Overrides[key]; ok {
+					effective = ov
+					overridden = true
 				}
-				out = append(out, ExpandedOccurrence{
-					SeriesID:      seriesID,
-					OccurrenceKey: key,
-					StartDate:     effective,
-					Overridden:    overridden,
-				})
+				effTime, parseErr := time.Parse("2006-01-02", effective[:10])
+				if parseErr == nil && !effTime.Before(ws) && !effTime.After(we) {
+					if len(out) >= MaxReturnedOccurrences {
+						return out, domain.NewError(domain.ErrResourceLimit, "query exceeded 5000 returned occurrences ceiling")
+					}
+					out = append(out, ExpandedOccurrence{
+						SeriesID:      seriesID,
+						OccurrenceKey: key,
+						StartDate:     effective,
+						Overridden:    overridden,
+					})
+				}
 			}
 		}
 
-		switch rule.Freq {
-		case FreqDaily:
-			curr = curr.AddDate(0, 0, rule.Interval)
-		case FreqWeekly:
-			curr = curr.AddDate(0, 0, 7*rule.Interval)
-		case FreqMonthly:
-			curr = curr.AddDate(0, rule.Interval, 0)
-		case FreqYearly:
-			curr = curr.AddDate(rule.Interval, 0, 0)
+		if len(weekdayFilter) > 0 && rule.Freq == FreqWeekly {
+			curr = curr.AddDate(0, 0, 1)
+		} else {
+			switch rule.Freq {
+			case FreqDaily:
+				curr = curr.AddDate(0, 0, rule.Interval)
+			case FreqWeekly:
+				curr = curr.AddDate(0, 0, 7*rule.Interval)
+			case FreqMonthly:
+				curr = curr.AddDate(0, rule.Interval, 0)
+			case FreqYearly:
+				curr = curr.AddDate(rule.Interval, 0, 0)
+			}
+		}
+	}
+
+	for _, addDate := range rule.Additions {
+		if seenKeys[addDate] || rule.Exclusions[addDate] {
+			continue
+		}
+		at, parseErr := time.Parse("2006-01-02", addDate)
+		if parseErr == nil && !at.Before(ws) && !at.After(we) {
+			out = append(out, ExpandedOccurrence{
+				SeriesID:      seriesID,
+				OccurrenceKey: addDate,
+				StartDate:     addDate,
+			})
 		}
 	}
 

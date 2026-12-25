@@ -21,7 +21,6 @@ func (s *Store) requireAbsentTx(tx *sql.Tx, kind, id string) error {
 	if err != nil {
 		return domain.NewError(domain.ErrStorageUnavailable, err.Error())
 	}
-	// DOM-002, API-014: Deletion tombstone counts as present and permanently blocks ID reuse in this epoch!
 	return domain.NewError(domain.ErrAlreadyExists, "aggregate ID already exists or was tombstoned in current epoch")
 }
 
@@ -129,7 +128,12 @@ func loadAllOfKindTx[T any](s *Store, tx *sql.Tx, kind string) ([]T, error) {
 }
 
 // Snapshot reads a consistent decrypted view of all canonical and local device state.
+// Fails closed immediately when strict key lock is active, even if zero rows exist (PRV-008).
 func (s *Store) Snapshot() (Snapshot, error) {
+	if s.vault.IsLocked() {
+		return Snapshot{}, domain.NewError(domain.ErrStorageUnavailable, "content key is locked; refusing content access (PRV-008)")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -196,6 +200,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 
 	return Snapshot{
 		OwnerEpoch:         s.activeEpoch,
+		ErasureGeneration:  s.erasureGen,
 		Tasks:              tasks,
 		Goals:              goals,
 		Events:             events,

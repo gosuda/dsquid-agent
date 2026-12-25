@@ -1,8 +1,9 @@
 // Package store implements Agenda's authoritative SQLite domain store with
 // authenticated AES-256-GCM payload encryption before SQLite/WAL writes,
 // serialized revisioned command transactions, HMAC-SHA-256 replay fences,
-// receipt-body erasure without re-execution, and outbox effect records
-// (ARC-001, ARC-004, DOM-010..DOM-014, API-005..API-008, PRV-007..PRV-017).
+// receipt-body erasure without re-execution, erasure generations, allowlisted
+// diagnostics, and outbox effect records
+// (ARC-001, ARC-004, DOM-010..DOM-014, API-005..API-008, PRV-001..PRV-020).
 package store
 
 import (
@@ -12,7 +13,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -63,6 +63,13 @@ func (v *EnvelopeVault) SetLocked(locked bool) {
 	v.locked = locked
 }
 
+// IsLocked reports whether the content key is currently withheld.
+func (v *EnvelopeVault) IsLocked() bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.locked
+}
+
 func (v *EnvelopeVault) EncryptJSON(aad string, payload any) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -103,43 +110,46 @@ type OutboxEffect struct {
 	ID          string `json:"id"`
 	AggregateID string `json:"aggregate_id"`
 	Kind        string `json:"kind"`
-	State       string `json:"state"` // "queued" | "admitted" | "confirmed" | "conflict" | "unknown"
+	State       string `json:"state"` // "queued" | "admitted" | "confirmed" | "conflict" | "unknown" | "canceled"
 	CreatedAt   string `json:"created_at"`
 }
 
 // Snapshot bundles a clean, read-only projection of Agenda's state for TUI, Gio GUI, and Web.
 type Snapshot struct {
-	OwnerEpoch         int64                      `json:"owner_epoch"`
-	Tasks              []domain.Task              `json:"tasks"`
-	Goals              []domain.Goal              `json:"goals"`
-	Events             []domain.CalendarEvent     `json:"events"`
-	Blocks             []domain.TimeBlock         `json:"blocks"`
-	Checkpoints        []domain.Checkpoint        `json:"checkpoints"`
-	Artifacts          []domain.Artifact          `json:"artifacts"`
-	Memories           []domain.MemoryFact        `json:"memories"`
-	RejectedPriorities []domain.RejectedPriority  `json:"rejected_priorities"`
-	LatestProposal     *planning.ReplanProposal   `json:"latest_proposal,omitempty"`
-	ActiveFocus        *focus.Session             `json:"active_focus,omitempty"`
-	SupportPacks       []support.Pack             `json:"support_packs"`
-	SupportExclusions  []support.Modality         `json:"support_exclusions"`
-	SupportPlayback    *support.ActivePlayback    `json:"support_playback,omitempty"`
-	QuietPolicy        notify.QuietPolicy         `json:"quiet_policy"`
-	Outbox             []OutboxEffect             `json:"outbox"`
-	AIStatus           string                     `json:"ai_status"`
+	OwnerEpoch         int64                     `json:"owner_epoch"`
+	ErasureGeneration  int64                     `json:"erasure_generation"`
+	Tasks              []domain.Task             `json:"tasks"`
+	Goals              []domain.Goal             `json:"goals"`
+	Events             []domain.CalendarEvent    `json:"events"`
+	Blocks             []domain.TimeBlock        `json:"blocks"`
+	Checkpoints        []domain.Checkpoint       `json:"checkpoints"`
+	Artifacts          []domain.Artifact         `json:"artifacts"`
+	Memories           []domain.MemoryFact       `json:"memories"`
+	RejectedPriorities []domain.RejectedPriority `json:"rejected_priority_records"`
+	LatestProposal     *planning.ReplanProposal  `json:"latest_proposal,omitempty"`
+	ActiveFocus        *focus.Session            `json:"active_focus,omitempty"`
+	SupportPacks       []support.Pack            `json:"support_packs"`
+	SupportExclusions  []support.Modality        `json:"support_exclusions"`
+	SupportPlayback    *support.ActivePlayback   `json:"support_playback,omitempty"`
+	QuietPolicy        notify.QuietPolicy        `json:"quiet_policy"`
+	Outbox             []OutboxEffect            `json:"outbox"`
+	AIStatus           string                    `json:"ai_status"`
 }
 
 // Store owns the transactional SQLite database and device-local Mindful/Support/Notify subsystems.
 type Store struct {
-	mu          sync.Mutex
-	db          *sql.DB
-	vault       *EnvelopeVault
-	epochKey    []byte
-	activeEpoch int64
-	retired     map[int64]bool
-	focusMgr    *focus.Manager
-	supportCat  *support.Catalog
-	notifyEng   *notify.Engine
-	aiStatus    string
+	mu            sync.Mutex
+	db            *sql.DB
+	vault         *EnvelopeVault
+	epochKey      []byte
+	activeEpoch   int64
+	erasureGen    int64
+	retired       map[int64]bool
+	erasedTargets map[string]int64
+	focusMgr      *focus.Manager
+	supportCat    *support.Catalog
+	notifyEng     *notify.Engine
+	aiStatus      string
 }
 
 // Open initializes or opens a SQLite store (pass ":memory:" for ephemeral/test runs).
@@ -163,15 +173,17 @@ func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focu
 	db.SetMaxOpenConns(1) // Serialized owner transactions (DOM-010, API-005)
 
 	s := &Store{
-		db:          db,
-		vault:       vault,
-		epochKey:    epochHMACKey,
-		activeEpoch: 1,
-		retired:     make(map[int64]bool),
-		focusMgr:    focus.NewManager(deviceID, clk),
-		supportCat:  support.NewDefaultCatalog(),
-		notifyEng:   notify.NewEngine(),
-		aiStatus:    "Manual Core Active · Dalgona agentPolicyV1 Ready (Voluntary)",
+		db:            db,
+		vault:         vault,
+		epochKey:      epochHMACKey,
+		activeEpoch:   1,
+		erasureGen:    1,
+		retired:       make(map[int64]bool),
+		erasedTargets: make(map[string]int64),
+		focusMgr:      focus.NewManager(deviceID, clk),
+		supportCat:    support.NewDefaultCatalog(),
+		notifyEng:     notify.NewEngine(),
+		aiStatus:      "Manual Core Active · Dalgona agentPolicyV1 Ready (Voluntary)",
 	}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
@@ -182,11 +194,13 @@ func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focu
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Vault() *EnvelopeVault      { return s.vault }
-func (s *Store) Focus() *focus.Manager      { return s.focusMgr }
-func (s *Store) Support() *support.Catalog  { return s.supportCat }
-func (s *Store) Notify() *notify.Engine     { return s.notifyEng }
-func (s *Store) ActiveEpoch() int64         { return s.activeEpoch }
+func (s *Store) Vault() *EnvelopeVault     { return s.vault }
+func (s *Store) Focus() *focus.Manager     { return s.focusMgr }
+func (s *Store) Support() *support.Catalog { return s.supportCat }
+func (s *Store) Notify() *notify.Engine    { return s.notifyEng }
+func (s *Store) ActiveEpoch() int64        { return s.activeEpoch }
+func (s *Store) EpochHMACKey() []byte      { return append([]byte(nil), s.epochKey...) }
+func (s *Store) ErasureGeneration() int64  { s.mu.Lock(); defer s.mu.Unlock(); return s.erasureGen }
 
 func (s *Store) SetAIStatus(status string) {
 	s.mu.Lock()
@@ -248,6 +262,24 @@ func (s *Store) migrate() error {
 		encrypted_payload BLOB,
 		created_at TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS erasure_fences (
+		scope_id TEXT NOT NULL PRIMARY KEY,
+		target_key TEXT NOT NULL,
+		generation INTEGER NOT NULL,
+		phase TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS diagnostics_log (
+		id TEXT NOT NULL PRIMARY KEY,
+		op_type TEXT NOT NULL,
+		outcome_code TEXT NOT NULL,
+		policy_version TEXT NOT NULL,
+		duration_ms INTEGER NOT NULL,
+		created_at TEXT NOT NULL,
+		expires_at TEXT NOT NULL
+	);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -257,6 +289,7 @@ func (s *Store) migrate() error {
 // API-005 ordering: decode -> auth/epoch -> receipt/fence lookup -> digest check ->
 // serialize precondition & mutation -> atomic commit of aggregate + receipt + outbox.
 func (s *Store) Dispatch(auth protocol.AuthContext, rawCommand []byte) protocol.CommandReply {
+	started := time.Now()
 	env, rawPayload, err := protocol.DecodeAndValidateEnvelope(rawCommand)
 	if err != nil {
 		cmdID := extractFallbackCommandID(rawCommand)
@@ -274,6 +307,10 @@ func (s *Store) Dispatch(auth protocol.AuthContext, rawCommand []byte) protocol.
 	}
 	if auth.AllowedOps != nil && !auth.AllowedOps[env.Operation] {
 		return rejectedReply(env.CommandID, domain.NewError(domain.ErrAuthorityDenied, "caller grant does not permit "+env.Operation))
+	}
+
+	if _, fenced := s.erasedTargets[env.Target.Kind+":"+env.Target.ID]; fenced {
+		return rejectedReply(env.CommandID, domain.NewError(domain.ErrStateConflict, "target is covered by a durable erasure fence"))
 	}
 
 	digest, err := protocol.ComputeKeyedDigest(s.epochKey, env, rawPayload)
@@ -297,14 +334,14 @@ func (s *Store) Dispatch(auth protocol.AuthContext, rawCommand []byte) protocol.
 		return rejectedReply(env.CommandID, opErr)
 	}
 
-	// Execute mutation inside a single serialized SQLite transaction (DOM-010).
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
 	receiptID := uuid.NewString()
 
-	// Special local focus & support operations owned by the initiating device (ARC-002, API-011).
 	if isDeviceFocusOrSupportOp(env.Operation) {
-		return s.dispatchDeviceOwnedLocked(auth, env, typedPayload, payloadMap, digest, receiptID, nowStr)
+		rep := s.dispatchDeviceOwnedLocked(auth, env, typedPayload, payloadMap, digest, receiptID, nowStr)
+		s.recordDiagnosticLocked(env.Operation, string(rep.Outcome), "v1", time.Since(started).Milliseconds(), now)
+		return rep
 	}
 
 	tx, txErr := s.db.Begin()
@@ -315,6 +352,9 @@ func (s *Store) Dispatch(auth protocol.AuthContext, rawCommand []byte) protocol.
 
 	committedRev, effectIDs, execErr := s.applyDomainMutationTx(tx, env, payloadMap, receiptID, now)
 	if execErr != nil {
+		// Release single SQLite connection via Rollback BEFORE writing allowlisted diagnostic!
+		_ = tx.Rollback()
+		s.recordDiagnosticLocked(env.Operation, string(domain.CodeOf(execErr)), "v1", time.Since(started).Milliseconds(), now)
 		return rejectedReply(env.CommandID, execErr)
 	}
 
@@ -344,6 +384,8 @@ func (s *Store) Dispatch(auth protocol.AuthContext, rawCommand []byte) protocol.
 	if err := tx.Commit(); err != nil {
 		return rejectedReply(env.CommandID, domain.NewError(domain.ErrStorageUnavailable, err.Error()))
 	}
+
+	s.recordDiagnosticLocked(env.Operation, string(protocol.OutcomeCommitted), "v1", time.Since(started).Milliseconds(), now)
 
 	targetCopy := env.Target
 	return protocol.CommandReply{

@@ -102,3 +102,48 @@ func TestPublicBusyShareStripsPrivateNotes(t *testing.T) {
 		t.Fatal("location leaked into generic busy share")
 	}
 }
+
+func TestSeriesMaterializationSearchAndEventIntervals(t *testing.T) {
+	if err := ValidateEventInterval(true, "2026-12-25", "2026-12-25"); CodeOf(err) != ErrInvalidInput {
+		t.Fatalf("expected all-day exclusive end <= start rejected, got %v", err)
+	}
+	if err := ValidateEventInterval(true, "2026-12-25", "2026-12-27"); err != nil {
+		t.Fatalf("expected multiday exclusive end valid, got %v", err)
+	}
+
+	series := TaskSeries{
+		ID:           "ser-1",
+		Title:        "Refill organizer tray",
+		Cadence:      CadenceCalendar,
+		IntervalDays: 2,
+		AnchorDate:   "2026-12-20",
+		MissedPolicy: MissedRollForward,
+		Active:       true,
+	}
+	occs, err := MaterializeSeriesOccurrences(series, nil, "", "2026-12-25", "2026-12-27")
+	if err != nil {
+		t.Fatalf("materialize series: %v", err)
+	}
+	if len(occs) != 2 || occs[0].Deadline.Date != "2026-12-25" || occs[0].OccurrenceKey != "2026-12-20" {
+		t.Fatalf("expected overdue instances coalesced once onto 2026-12-25 preserving original key, got %+v", occs)
+	}
+
+	afterComp := TaskSeries{
+		ID:           "ser-2",
+		Title:        "Wash weighted blanket cover",
+		Cadence:      CadenceAfterCompletion,
+		IntervalDays: 7,
+		AnchorDate:   "2026-12-01",
+		MissedPolicy: MissedRollForward,
+		Active:       true,
+	}
+	occs2, err := MaterializeSeriesOccurrences(afterComp, nil, "2026-12-22", "2026-12-25", "2026-12-31")
+	if err != nil || len(occs2) != 1 || occs2[0].Deadline.Date != "2026-12-29" {
+		t.Fatalf("expected after-completion occurrence on 2026-12-29, got %+v err=%v", occs2, err)
+	}
+
+	found := FilterAndSearchTasks(occs2, "blanket", false, "")
+	if len(found) != 1 {
+		t.Fatalf("expected in-memory search hit, got %+v", found)
+	}
+}

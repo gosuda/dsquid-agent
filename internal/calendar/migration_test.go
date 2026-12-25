@@ -53,7 +53,6 @@ func TestICSImportPreviewSuppressesSideEffectsDeduplicatesAndHonorsCeilings(t *t
 		t.Fatalf("expected custom source property preserved (CAL-018), got %+v", ev1.RawPreservedProps)
 	}
 
-	// Repeat import with identical record MUST classify as duplicate rather than re-inserting (PROD-A05, CAL-017).
 	existing := map[string]string{
 		ev1.StableSourceKey: ev1.Title + "|" + ev1.StartValue + "|" + ev1.EndValue,
 	}
@@ -106,5 +105,46 @@ func TestICSExportStripsPrivatePrepAndReportsFidelity(t *testing.T) {
 	}
 	if !strings.Contains(res.ICSContent, "BEGIN:VTODO") || !strings.Contains(res.ICSContent, "DUE;VALUE=DATE:20261228") {
 		t.Fatalf("expected VTODO with date-only DUE (no 23:59 invention), got:\n%s", res.ICSContent)
+	}
+}
+
+func TestDSTGapFoldDisambiguationSeriesSplitAndCompatibilityMatrix(t *testing.T) {
+	gap := TimeValue{Kind: KindZoned, Value: "2026-03-08T02:30", Zone: "America/New_York"}
+	if _, err := gap.ResolveInstant(); domain.CodeOf(err) != domain.ErrInvalidLocalTime {
+		t.Fatalf("expected nonexistent DST gap rejected, got %v", err)
+	}
+
+	foldMissing := TimeValue{Kind: KindZoned, Value: "2026-11-01T01:30", Zone: "America/New_York"}
+	if _, err := foldMissing.ResolveInstant(); domain.CodeOf(err) != domain.ErrInvalidLocalTime {
+		t.Fatalf("expected ambiguous DST fold without choice rejected, got %v", err)
+	}
+
+	foldEarlier := TimeValue{Kind: KindZoned, Value: "2026-11-01T01:30", Zone: "America/New_York", AmbiguityChoice: "earlier"}
+	foldLater := TimeValue{Kind: KindZoned, Value: "2026-11-01T01:30", Zone: "America/New_York", AmbiguityChoice: "later"}
+	tEarly, err1 := foldEarlier.ResolveInstant()
+	tLate, err2 := foldLater.ResolveInstant()
+	if err1 != nil || err2 != nil || tLate.Sub(tEarly) != time.Hour {
+		t.Fatalf("expected 1h separation between earlier and later DST fold choices, got early=%v late=%v err1=%v err2=%v", tEarly, tLate, err1, err2)
+	}
+
+	orig := RecurrenceRule{
+		Freq:       FreqWeekly,
+		Interval:   1,
+		Exclusions: map[string]bool{"2026-12-11": true, "2026-12-25": true},
+		Overrides:  map[string]string{"2026-12-18": "2026-12-19"},
+	}
+	before, splitAnchor, after, err := SplitSeriesFollowing("2026-12-04", orig, "2026-12-25", RecurrenceRule{Freq: FreqWeekly, Interval: 2})
+	if err != nil {
+		t.Fatalf("split following: %v", err)
+	}
+	if before.UntilDate != "2026-12-24" || !before.Exclusions["2026-12-11"] || before.Overrides["2026-12-18"] != "2026-12-19" {
+		t.Fatalf("preceding series history altered: %+v", before)
+	}
+	if splitAnchor != "2026-12-25" || !after.Exclusions["2026-12-25"] || after.Interval != 2 {
+		t.Fatalf("following series unexpected: anchor=%s after=%+v", splitAnchor, after)
+	}
+
+	if len(PublishedCompatibilityMatrix()) < 5 {
+		t.Fatal("expected complete published compatibility matrix")
 	}
 }
