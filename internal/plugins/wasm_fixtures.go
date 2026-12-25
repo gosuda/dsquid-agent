@@ -9,10 +9,7 @@ import (
 // proposal plugin shipped with Agenda (PLG-006).
 const BundledGentlePacingPackageID = "agenda.plugin.gentle-pacing"
 
-// InstallBundledGentlePacingPlugin registers the deterministic WASI preview1
-// gentle-pacing proposal plugin on Host without granting any host filesystem,
-// environment, SQL, or network capabilities (PLG-004..PLG-007).
-func InstallBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev int64) error {
+func buildBundledGentlePacingPackage(defaultTaskID string, defaultRev int64) (ManifestV1, []byte, []string) {
 	if defaultTaskID == "" {
 		defaultTaskID = "30000000-0000-4000-8000-000000000001"
 	}
@@ -22,6 +19,7 @@ func InstallBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev 
 		defaultRev,
 	)
 	wasm := BuildWASIStdoutModule(propJSON, "")
+	grants := []string{"tasks.read_selection", "plan.submit_proposal"}
 	manifest := ManifestV1{
 		PackageID:            BundledGentlePacingPackageID,
 		PackageVersion:       "1.0.0",
@@ -31,7 +29,7 @@ func InstallBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev 
 		Runtime:              RuntimeWASIPreview1,
 		HostABI:              HostABIV1,
 		Operations:           []OperationDecl{{Name: "propose_pacing", InputSchemaDigest: "sha256:v1-in", OutputSchemaDigest: "sha256:v1-out"}},
-		RequiredCapabilities: []string{"tasks.read_selection", "plan.submit_proposal"},
+		RequiredCapabilities: grants,
 		Limits: ResourceLimits{
 			MaxArtifactBytes: 64 * 1024,
 			MaxMemoryPages:   4,
@@ -41,7 +39,26 @@ func InstallBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev 
 			MaxStderrBytes:   4 * 1024,
 		},
 	}
-	return h.Install(manifest, wasm, []string{"tasks.read_selection", "plan.submit_proposal"})
+	return manifest, wasm, grants
+}
+
+// InstallBundledGentlePacingPlugin registers the deterministic WASI preview1
+// gentle-pacing proposal plugin on Host without granting any host filesystem,
+// environment, SQL, or network capabilities (PLG-004..PLG-007).
+func InstallBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev int64) error {
+	manifest, wasm, grants := buildBundledGentlePacingPackage(defaultTaskID, defaultRev)
+	return h.Install(manifest, wasm, grants)
+}
+
+// RefreshBundledGentlePacingPlugin atomically updates or installs the vetted
+// first-party gentle-pacing fixture against the active primary task revision
+// while preserving the Host's diagnostics log and concurrency pool (PLG-006, PLG-009).
+func RefreshBundledGentlePacingPlugin(h *Host, defaultTaskID string, defaultRev int64) error {
+	manifest, wasm, grants := buildBundledGentlePacingPackage(defaultTaskID, defaultRev)
+	if err := h.StageAndActivateUpdate(manifest, wasm, grants); err == nil {
+		return nil
+	}
+	return h.Install(manifest, wasm, grants)
 }
 
 // BuildWASIStdoutModule synthesizes a deterministic, valid WASI preview1

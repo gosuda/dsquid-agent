@@ -95,10 +95,15 @@ func TestGoogleCalendarConditionalETagAndUnknownReconciliation(t *testing.T) {
 }
 
 func TestG1ResearchBrokerSSRFDefenseUntrustedSourceAndQueueBounds(t *testing.T) {
-	// DAL-008 / DAL-A08: Block non-HTTPS, localhost, private IPs, and cloud metadata IPs
+	// DAL-008 / DAL-A08: Block non-HTTPS, localhost, trailing-dot FQDNs, CGNAT, IPv4-mapped IPv6, and cloud metadata IPs
 	for _, blocked := range []string{
 		"http://example.com/article",
 		"https://localhost:8480/api/v1/snapshot",
+		"https://localhost.:8480/api/v1/snapshot",
+		"https://metadata.google.internal./computeMetadata/v1/",
+		"https://100.64.0.10/internal",
+		"https://[::ffff:169.254.169.254]/latest/meta-data/",
+		"https://[fc00::1]/secret",
 		"https://169.254.169.254/latest/meta-data/",
 		"https://192.168.1.10/admin",
 		"https://user:secret@example.com/doc",

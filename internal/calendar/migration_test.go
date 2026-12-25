@@ -108,7 +108,7 @@ func TestICSExportStripsPrivatePrepAndReportsFidelity(t *testing.T) {
 	}
 }
 
-func TestDSTGapFoldDisambiguationSeriesSplitAndCompatibilityMatrix(t *testing.T) {
+func TestDSTGapFoldDisambiguationSeriesSplitBiweeklyByWeekdayAndMalformedOverride(t *testing.T) {
 	gap := TimeValue{Kind: KindZoned, Value: "2026-03-08T02:30", Zone: "America/New_York"}
 	if _, err := gap.ResolveInstant(); domain.CodeOf(err) != domain.ErrInvalidLocalTime {
 		t.Fatalf("expected nonexistent DST gap rejected, got %v", err)
@@ -142,6 +142,31 @@ func TestDSTGapFoldDisambiguationSeriesSplitAndCompatibilityMatrix(t *testing.T)
 	}
 	if splitAnchor != "2026-12-25" || !after.Exclusions["2026-12-25"] || after.Interval != 2 {
 		t.Fatalf("following series unexpected: anchor=%s after=%+v", splitAnchor, after)
+	}
+
+	// Malformed short override string returns typed error without panicking
+	badOverride := RecurrenceRule{
+		Freq:      FreqDaily,
+		Interval:  1,
+		Overrides: map[string]string{"2026-12-01": "short"},
+	}
+	if _, err := ExpandSeries("ser-bad", "2026-12-01", badOverride, "2026-12-01", "2026-12-05"); domain.CodeOf(err) != domain.ErrInvalidLocalTime {
+		t.Fatalf("expected malformed short override rejected with ErrInvalidLocalTime, got %v", err)
+	}
+
+	// Biweekly (Interval=2) with ByWeekday=[Monday, Wednesday] skips intermediate week!
+	biweekly := RecurrenceRule{
+		Freq:      FreqWeekly,
+		Interval:  2,
+		ByWeekday: []time.Weekday{time.Monday, time.Wednesday},
+	}
+	occs, err := ExpandSeries("ser-biweekly", "2026-12-07", biweekly, "2026-12-07", "2026-12-24")
+	if err != nil {
+		t.Fatalf("expand biweekly: %v", err)
+	}
+	// Week of Dec 7 (Dec 7 Mon, Dec 9 Wed), skip Week of Dec 14, include Week of Dec 21 (Dec 21 Mon, Dec 23 Wed) -> 4 occurrences
+	if len(occs) != 4 || occs[2].StartDate != "2026-12-21" || occs[3].StartDate != "2026-12-23" {
+		t.Fatalf("expected 4 biweekly Mon/Wed occurrences skipping week 2, got %+v", occs)
 	}
 
 	if len(PublishedCompatibilityMatrix()) < 5 {

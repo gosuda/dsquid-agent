@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/gosuda/dsquid-agent/internal/domain"
@@ -129,6 +131,12 @@ func (e *Engine) IssueScheduleBundle(
 			items = append(items, cp)
 		}
 	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].RuleID != items[j].RuleID {
+			return items[i].RuleID < items[j].RuleID
+		}
+		return items[i].LogicalSlotKey < items[j].LogicalSlotKey
+	})
 
 	bundle := &ScheduleBundle{
 		BundleID:        bundleID,
@@ -149,6 +157,7 @@ func (e *Engine) IssueScheduleBundle(
 // bridge verifying bundle digests, monotonic validity across clock jumps/reboots,
 // partial OS registration, and durable local suppression tombstones (NOT-011..NOT-015, ARC-009).
 type PairedDeviceBridge struct {
+	mu                sync.Mutex
 	deviceID          string
 	hmacKey           []byte
 	bootID            string
@@ -164,7 +173,7 @@ type PairedDeviceBridge struct {
 func NewPairedDeviceBridge(deviceID string, hmacKey []byte, bootID string) *PairedDeviceBridge {
 	return &PairedDeviceBridge{
 		deviceID:          deviceID,
-		hmacKey:           hmacKey,
+		hmacKey:           append([]byte(nil), hmacKey...),
 		bootID:            bootID,
 		installState:      InstallPending,
 		localSuppressed:   make(map[string]bool),
@@ -176,6 +185,9 @@ func NewPairedDeviceBridge(deviceID string, hmacKey []byte, bootID string) *Pair
 // AcceptBundle verifies sender HMAC, device ownership, and monotonic bundle revision,
 // preserves newer local suppression tombstones, and records truthful OS install status (NOT-011, NOT-013).
 func (b *PairedDeviceBridge) AcceptBundle(bundle *ScheduleBundle, currentMonoSec int64, failedSlotKeys map[string]bool) (DeviceInstallState, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if bundle.OwnerDeviceID != b.deviceID {
 		return b.installState, domain.NewError(domain.ErrAuthorityDenied, "bundle owner_device_id mismatch")
 	}
@@ -216,6 +228,8 @@ func (b *PairedDeviceBridge) AcceptBundle(bundle *ScheduleBundle, currentMonoSec
 
 // SuppressLocally installs a durable logical tombstone immediately offline (NOT-013).
 func (b *PairedDeviceBridge) SuppressLocally(ruleID, slotKey string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	k := slotMapKey(ruleID, slotKey)
 	b.localSuppressed[k] = true
 	delete(b.installedSlots, k)
@@ -224,6 +238,8 @@ func (b *PairedDeviceBridge) SuppressLocally(ruleID, slotKey string) {
 // NotifyRebootOrClockDiscontinuity suspends unprovable bundle validity on reboot
 // rather than risking overlapping ownership or backward-clock extension (NOT-012).
 func (b *PairedDeviceBridge) NotifyRebootOrClockDiscontinuity(newBootID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if newBootID != b.bootID {
 		b.bootID = newBootID
 		b.installState = InstallSuspended
@@ -233,6 +249,9 @@ func (b *PairedDeviceBridge) NotifyRebootOrClockDiscontinuity(newBootID string) 
 // CheckCallbackAdmission rechecks current local suppression, permission, reboot
 // suspension, and monotonic validity before firing an OS alarm callback (NOT-011, NOT-012).
 func (b *PairedDeviceBridge) CheckCallbackAdmission(ruleID, slotKey string, currentMonoSec int64) (Occurrence, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if !b.permissionGranted {
 		return Occurrence{}, domain.NewError(domain.ErrAuthorityDenied, "OS notification permission revoked")
 	}
@@ -255,6 +274,9 @@ func (b *PairedDeviceBridge) CheckCallbackAdmission(ruleID, slotKey string, curr
 
 // CapabilityReport returns truthful device delivery capabilities (NOT-015).
 func (b *PairedDeviceBridge) CapabilityReport(processCond string) DeviceCapabilityReport {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	perm := "granted"
 	if !b.permissionGranted {
 		perm = "revoked"
@@ -274,8 +296,27 @@ func (b *PairedDeviceBridge) CapabilityReport(processCond string) DeviceCapabili
 
 func computeBundleDigest(key []byte, b *ScheduleBundle) string {
 	mac := hmac.New(sha256.New, key)
-	_, _ = fmt.Fprintf(mac, "%s|%s|%d|%d|%d|%d|%d",
+	_, _ = fmt.Fprintf(mac, "%s|%s|%d|%d|%d|%d|%d|%d|%d",
 		b.BundleID, b.OwnerDeviceID, b.OwnerEpoch, b.BundleRevision,
-		b.PolicyRevision, b.ValiditySeconds, len(b.Occurrences))
+		b.PolicyRevision, b.ValiditySeconds, b.IssuedAt.UTC().UnixNano(),
+		b.ValidUntil.UTC().UnixNano(), len(b.Occurrences))
+
+	occs := make([]Occurrence, len(b.Occurrences))
+	copy(occs, b.Occurrences)
+	sort.Slice(occs, func(i, j int) bool {
+		if occs[i].RuleID != occs[j].RuleID {
+			return occs[i].RuleID < occs[j].RuleID
+		}
+		if occs[i].LogicalSlotKey != occs[j].LogicalSlotKey {
+			return occs[i].LogicalSlotKey < occs[j].LogicalSlotKey
+		}
+		return occs[i].ID < occs[j].ID
+	})
+	for _, occ := range occs {
+		_, _ = fmt.Fprintf(mac, "|occ:%s:%s:%s:%s:%s:%s:%s:%d:%d",
+			occ.ID, occ.RuleID, occ.LogicalSlotKey, occ.Class,
+			occ.Authority, occ.LockScreenTitle, occ.UnlockedBody,
+			occ.NotBefore.UTC().UnixNano(), occ.ExpiresAt.UTC().UnixNano())
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }

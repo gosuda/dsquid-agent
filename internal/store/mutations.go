@@ -12,6 +12,13 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 )
 
+func expectedRevision(env *protocol.CommandEnvelope) (int64, error) {
+	if env.Precondition.Kind != "revision" || env.Precondition.Revision == nil {
+		return 0, domain.NewFieldError(domain.ErrInvalidEnvelope, "precondition", env.Operation+" requires revision precondition")
+	}
+	return *env.Precondition.Revision, nil
+}
+
 func (s *Store) lookupReceiptLocked(scope string, epoch int64, idemKey, currentCmdID, digest string) (*protocol.CommandReply, error) {
 	var (
 		receiptID, origCmdID, storedDigest, targetKind, targetID, outcome, ownerTime, effectsJSON string
@@ -117,26 +124,42 @@ func (s *Store) dispatchDeviceOwnedLocked(
 		}
 		committedRev = sess.Revision
 	case protocol.OpFocusPause:
-		sess, err := s.focusMgr.Pause(env.Target.ID, *env.Precondition.Revision)
+		revReq, err := expectedRevision(env)
+		if err != nil {
+			return rejectedReply(env.CommandID, err)
+		}
+		sess, err := s.focusMgr.Pause(env.Target.ID, revReq)
 		if err != nil {
 			return rejectedReply(env.CommandID, err)
 		}
 		committedRev = sess.Revision
 	case protocol.OpFocusResume:
-		sess, err := s.focusMgr.Resume(env.Target.ID, *env.Precondition.Revision)
+		revReq, err := expectedRevision(env)
+		if err != nil {
+			return rejectedReply(env.CommandID, err)
+		}
+		sess, err := s.focusMgr.Resume(env.Target.ID, revReq)
 		if err != nil {
 			return rejectedReply(env.CommandID, err)
 		}
 		committedRev = sess.Revision
 	case protocol.OpFocusExtend:
+		revReq, err := expectedRevision(env)
+		if err != nil {
+			return rejectedReply(env.CommandID, err)
+		}
 		extra, _ := extractIntField(payloadMap, "extra_seconds", 900)
-		sess, err := s.focusMgr.Extend(env.Target.ID, *env.Precondition.Revision, extra)
+		sess, err := s.focusMgr.Extend(env.Target.ID, revReq, extra)
 		if err != nil {
 			return rejectedReply(env.CommandID, err)
 		}
 		committedRev = sess.Revision
 	case protocol.OpFocusStop:
-		sess, fenced, err := s.focusMgr.LocalStop(env.Target.ID, *env.Precondition.Revision)
+		revReq, err := expectedRevision(env)
+		if err != nil {
+			return rejectedReply(env.CommandID, err)
+		}
+		sess, fenced, err := s.focusMgr.LocalStop(env.Target.ID, revReq)
 		fenceApplied = fenced
 		if err != nil {
 			rep := rejectedReply(env.CommandID, err)
@@ -240,8 +263,12 @@ func (s *Store) applyDomainMutationTx(
 
 	case protocol.OpTaskReady, protocol.OpTaskStart, protocol.OpTaskPause,
 		protocol.OpTaskBlock, protocol.OpTaskComplete, protocol.OpTaskDrop, protocol.OpTaskRestore:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var tk domain.Task
-		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, *env.Precondition.Revision, &tk); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, expRev, &tk); err != nil {
 			return 0, nil, err
 		}
 		if err := tk.ApplyTransition(domain.TaskTransitionOp(env.Operation), receiptID, now); err != nil {
@@ -253,8 +280,12 @@ func (s *Store) applyDomainMutationTx(
 		return tk.Revision, effectIDs, nil
 
 	case protocol.OpTaskArchive:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var tk domain.Task
-		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, *env.Precondition.Revision, &tk); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, expRev, &tk); err != nil {
 			return 0, nil, err
 		}
 		rev, err := domain.NextRevision(tk.Revision)
@@ -270,8 +301,12 @@ func (s *Store) applyDomainMutationTx(
 		return tk.Revision, effectIDs, nil
 
 	case protocol.OpTaskUpdate:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var tk domain.Task
-		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, *env.Precondition.Revision, &tk); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "task", env.Target.ID, expRev, &tk); err != nil {
 			return 0, nil, err
 		}
 		if title, ok := payload["title"].(string); ok {
@@ -336,15 +371,18 @@ func (s *Store) applyDomainMutationTx(
 		if src == "google_calendar" {
 			srcState = domain.EventProviderPending
 		}
+		allDay, _ := payload["all_day"].(bool)
 		ev := domain.CalendarEvent{
 			ID:               env.Target.ID,
 			Revision:         0,
 			CalendarID:       defaultStr(strField(payload, "calendar_id"), "cal-primary"),
 			Title:            title,
+			AllDay:           allDay,
 			StartAt:          strField(payload, "start_at"),
 			EndAt:            strField(payload, "end_at"),
 			Zone:             defaultStr(strField(payload, "zone"), "Asia/Seoul"),
 			Location:         strField(payload, "location"),
+			PublicNotes:      strField(payload, "public_notes"),
 			PrivatePrepNotes: strField(payload, "private_prep_notes"),
 			Availability:     defaultStr(strField(payload, "availability"), "busy"),
 			Visibility:       defaultStr(strField(payload, "visibility"), "default"),
@@ -366,8 +404,12 @@ func (s *Store) applyDomainMutationTx(
 		return 0, effectIDs, nil
 
 	case protocol.OpEventMove:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var ev domain.CalendarEvent
-		if err := s.loadAggregateAtRevisionTx(tx, "event", env.Target.ID, *env.Precondition.Revision, &ev); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "event", env.Target.ID, expRev, &ev); err != nil {
 			return 0, nil, err
 		}
 		if !ev.OrganizerSelf && ev.Source != "native" {
@@ -379,6 +421,9 @@ func (s *Store) applyDomainMutationTx(
 		}
 		ev.Revision = rev
 		ev.UpdatedAt = now
+		if z := strField(payload, "zone"); z != "" {
+			ev.Zone = z
+		}
 		if ev.Source == "google_calendar" {
 			// CAL-009: Preserve last-confirmed start/end until provider confirms!
 			ev.DesiredStartAt = strField(payload, "start_at")
@@ -438,10 +483,44 @@ func (s *Store) applyDomainMutationTx(
 		}
 		return 0, effectIDs, nil
 
+	case protocol.OpBlockMove:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
+		var blk domain.TimeBlock
+		if err := s.loadAggregateAtRevisionTx(tx, "block", env.Target.ID, expRev, &blk); err != nil {
+			return 0, nil, err
+		}
+		newStart := strField(payload, "start_at")
+		newEnd := strField(payload, "end_at")
+		if err := domain.ValidateEventInterval(false, newStart, newEnd); err != nil {
+			return 0, nil, err
+		}
+		rev, err := domain.NextRevision(blk.Revision)
+		if err != nil {
+			return 0, nil, err
+		}
+		blk.StartAt = newStart
+		blk.EndAt = newEnd
+		if z := strField(payload, "zone"); z != "" {
+			blk.Zone = z
+		}
+		blk.Revision = rev
+		blk.UpdatedAt = now
+		if err := s.putAggregateTx(tx, "block", blk.ID, blk.Revision, false, blk, now); err != nil {
+			return 0, nil, err
+		}
+		return blk.Revision, effectIDs, nil
+
 	case protocol.OpBlockDelete:
 		// DOM-006, PROD-005: Removing a time block tombstones ONLY the block, never its task!
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var blk domain.TimeBlock
-		if err := s.loadAggregateAtRevisionTx(tx, "block", env.Target.ID, *env.Precondition.Revision, &blk); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "block", env.Target.ID, expRev, &blk); err != nil {
 			return 0, nil, err
 		}
 		rev, err := domain.NextRevision(blk.Revision)
@@ -481,8 +560,12 @@ func (s *Store) applyDomainMutationTx(
 		return 0, effectIDs, nil
 
 	case protocol.OpGoalTransition:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var g domain.Goal
-		if err := s.loadAggregateAtRevisionTx(tx, "goal", env.Target.ID, *env.Precondition.Revision, &g); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "goal", env.Target.ID, expRev, &g); err != nil {
 			return 0, nil, err
 		}
 		nextState := domain.GoalState(strField(payload, "state"))
@@ -514,6 +597,7 @@ func (s *Store) applyDomainMutationTx(
 			Zone:               defaultStr(strField(payload, "zone"), "Asia/Seoul"),
 			Disruption:         planning.DisruptionKind(defaultStr(strField(payload, "disruption"), string(planning.DisruptionMakeTodaySmaller))),
 			LateMinutes:        lateMin,
+			FreezeUntil:        strField(payload, "freeze_until"),
 			Tasks:              tasks,
 			Events:             events,
 			Blocks:             blocks,
@@ -574,6 +658,7 @@ func (s *Store) applyDomainMutationTx(
 			TargetKind:      defaultStr(strField(payload, "target_kind"), "task"),
 			TargetID:        strField(payload, "target_id"),
 			AcceptedText:    strField(payload, "accepted_text"),
+			ProposedText:    strField(payload, "proposed_text"),
 			NextConcreteAct: strField(payload, "next_concrete_action"),
 			UpdatedAt:       now,
 		}
@@ -585,13 +670,14 @@ func (s *Store) applyDomainMutationTx(
 	case protocol.OpArtifactSave:
 		inv := domain.InvolvementMode(defaultStr(strField(payload, "involvement"), string(domain.InvolvementDraft)))
 		art := domain.Artifact{
-			ID:          env.Target.ID,
-			Revision:    0,
-			Kind:        defaultStr(strField(payload, "kind"), "brief"),
-			Title:       defaultStr(strField(payload, "title"), "Untitled note"),
-			Body:        strField(payload, "body"),
-			Involvement: inv,
-			UpdatedAt:   now,
+			ID:             env.Target.ID,
+			Revision:       0,
+			Kind:           defaultStr(strField(payload, "kind"), "brief"),
+			Title:          defaultStr(strField(payload, "title"), "Untitled note"),
+			Body:           strField(payload, "body"),
+			Involvement:    inv,
+			OriginThreadID: strField(payload, "origin_thread_id"),
+			UpdatedAt:      now,
 		}
 		if err := s.putAggregateTx(tx, "artifact", art.ID, art.Revision, false, art, now); err != nil {
 			return 0, nil, err
@@ -614,8 +700,12 @@ func (s *Store) applyDomainMutationTx(
 		return 0, effectIDs, nil
 
 	case protocol.OpMemoryForget:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
 		var mem domain.MemoryFact
-		if err := s.loadAggregateAtRevisionTx(tx, "memory", env.Target.ID, *env.Precondition.Revision, &mem); err != nil {
+		if err := s.loadAggregateAtRevisionTx(tx, "memory", env.Target.ID, expRev, &mem); err != nil {
 			return 0, nil, err
 		}
 		rev, err := domain.NextRevision(mem.Revision)

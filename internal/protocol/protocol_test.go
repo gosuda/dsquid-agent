@@ -121,3 +121,23 @@ func TestKeyedDigestJCSInvarianceAndDuplicateKeyRejection(t *testing.T) {
 		t.Fatalf("expected duplicate JSON key rejected, got %v", err)
 	}
 }
+
+func TestRevisionedMutationsRejectAbsentPreconditionsAndUnknownFields(t *testing.T) {
+	invalidEnvelopes := []string{
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"event.move","target":{"kind":"event","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{"start_at":"2026-12-25T15:00:00Z","end_at":"2026-12-25T16:00:00Z"}}`,
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"block.move","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{"start_at":"2026-12-25T15:00:00Z","end_at":"2026-12-25T16:00:00Z"}}`,
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"block.delete","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{}}`,
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"goal.transition","target":{"kind":"goal","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{"state":"paused"}}`,
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"memory.forget","target":{"kind":"memory","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{}}`,
+		`{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"00000000-0000-4000-8000-000000000101","operation":"event.create","target":{"kind":"event","id":"00000000-0000-4000-8000-000000000201"},"precondition":{"kind":"absent"},"payload":{"title":"Sync","unexpected_secret":true}}`,
+	}
+	for i, raw := range invalidEnvelopes {
+		env, pay, err := DecodeAndValidateEnvelope([]byte(raw))
+		if err != nil {
+			t.Fatalf("case %d unexpected envelope decode error: %v", i, err)
+		}
+		if _, opErr := ValidateOperationPayload(env, pay.(map[string]any)); domain.CodeOf(opErr) != domain.ErrInvalidEnvelope {
+			t.Fatalf("case %d expected ErrInvalidEnvelope, got %v", i, opErr)
+		}
+	}
+}

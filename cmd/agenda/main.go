@@ -3,27 +3,59 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/gosuda/dsquid-agent/internal/api"
 	"github.com/gosuda/dsquid-agent/internal/integrations/dalgona"
 	"github.com/gosuda/dsquid-agent/internal/store"
 )
 
+func resolveOwnerToken(listenAddr, envToken string) (string, bool, error) {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	trimmedHost := strings.TrimSpace(host)
+	isLoopback := strings.EqualFold(trimmedHost, "localhost")
+	if !isLoopback {
+		if ip := net.ParseIP(trimmedHost); ip != nil && ip.IsLoopback() {
+			isLoopback = true
+		}
+	}
+
+	tok := strings.TrimSpace(envToken)
+	if tok != "" {
+		return tok, false, nil
+	}
+	if !isLoopback {
+		return "", false, fmt.Errorf("refusing non-loopback bind %q without explicit AGENDA_OWNER_TOKEN (ARC-010)", listenAddr)
+	}
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", false, fmt.Errorf("generate ephemeral owner token: %w", err)
+	}
+	return hex.EncodeToString(buf), true, nil
+}
+
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8480", "Local listen address (never expose unauthenticated)")
+	addr := flag.String("addr", "127.0.0.1:8480", "Local listen address (non-loopback requires explicit AGENDA_OWNER_TOKEN)")
 	dsn := flag.String("db", "agenda.sqlite", "Encrypted SQLite store path (or :memory:)")
 	webDir := flag.String("web-dir", "web/dist", "Built static Web UI bundle path")
 	seed := flag.Bool("seed-demo", true, "Seed synthetic neurodivergent-ergonomic demo records when empty")
 	flag.Parse()
 
-	token := os.Getenv("AGENDA_OWNER_TOKEN")
-	if token == "" {
-		token = "agenda-local-dev-token"
+	token, generatedEphemeral, err := resolveOwnerToken(*addr, os.Getenv("AGENDA_OWNER_TOKEN"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	st, err := store.Open(*dsn, nil, nil, "linux-host", nil)
@@ -46,7 +78,11 @@ func main() {
 	})
 
 	srv := api.NewServer(st, dal, token, *webDir)
-	fmt.Printf("Agenda host listening on http://%s (epoch %d)\n", *addr, st.ActiveEpoch())
+	if generatedEphemeral {
+		fmt.Printf("Agenda host listening on http://%s (epoch %d · generated ephemeral local owner token)\n", *addr, st.ActiveEpoch())
+	} else {
+		fmt.Printf("Agenda host listening on http://%s (epoch %d)\n", *addr, st.ActiveEpoch())
+	}
 	if err := http.ListenAndServe(*addr, srv.Handler()); err != nil {
 		log.Fatalf("server stopped: %v", err)
 	}

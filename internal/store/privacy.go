@@ -52,10 +52,10 @@ type ErasureReceipt struct {
 }
 
 // ExecuteScopedErasure records a durable erasure fence first, increments the store's
-// erasure generation (blocking stale in-flight model jobs), purges local ciphertexts,
-// cancels unadmitted outbox work while keeping admitted work honestly uncertain,
-// marks independent accepted artifacts source_changed, and reports offline/provider
-// boundaries separately (PRV-004, PRV-014..PRV-017).
+// erasure generation (blocking stale in-flight model jobs), purges local ciphertexts
+// and matching receipt bodies, cancels unadmitted outbox work while keeping admitted
+// work honestly uncertain, marks matching accepted artifacts source_changed, and
+// reports offline/provider boundaries separately (PRV-004, PRV-010, PRV-014..PRV-017).
 func (s *Store) ExecuteScopedErasure(
 	scopeID string,
 	targets []protocol.Target,
@@ -88,8 +88,15 @@ func (s *Store) ExecuteScopedErasure(
 		BackupBoundaryNote:       "User-retained exports and external provider server copies remain outside local SQLite erasure until expired or separately deleted (PRV-016, PRV-019).",
 	}
 
+	erasedIDSet := make(map[string]bool, len(targets))
+	erasedConversationScope := false
+
 	for i, tgt := range targets {
 		key := tgt.Kind + ":" + tgt.ID
+		erasedIDSet[tgt.ID] = true
+		if tgt.Kind == "conversation" || tgt.Kind == "source" {
+			erasedConversationScope = true
+		}
 		fenceID := fmt.Sprintf("%s:%d", scopeID, i)
 		if _, err := tx.Exec(`
 			INSERT OR REPLACE INTO erasure_fences (scope_id, target_key, generation, phase, created_at)
@@ -104,6 +111,14 @@ func (s *Store) ExecuteScopedErasure(
 			UPDATE aggregates SET tombstoned = 1, ciphertext = NULL, revision = revision + 1, updated_at = ?
 			WHERE kind = ? AND id = ?
 		`, nowStr, tgt.Kind, tgt.ID); err != nil {
+			return ErasureReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+		}
+
+		// Purge encrypted receipt bodies targeting the erased aggregate while keeping minimal replay fences (PRV-010, PRV-014)
+		if _, err := tx.Exec(`
+			UPDATE command_receipts SET body_erased = 1, encrypted_body = NULL
+			WHERE target_kind = ? AND target_id = ?
+		`, tgt.Kind, tgt.ID); err != nil {
 			return ErasureReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
 		}
 		receipt.PurgedTargets = append(receipt.PurgedTargets, key)
@@ -139,11 +154,18 @@ func (s *Store) ExecuteScopedErasure(
 		}
 	}
 
-	// PRV-004: Mark independent accepted artifacts as SourceChanged without silently rewriting them
+	// PRV-004 / PROD-001: Mark independent accepted artifacts as SourceChanged only when
+	// their originating thread/source was erased (or on conversation-scope erasure for unlinked briefs),
+	// leaving unrelated Library artifacts untouched when erasing an unrelated task or memory.
 	arts, err := loadAllOfKindTx[domain.Artifact](s, tx, "artifact")
 	if err == nil {
 		for _, art := range arts {
-			if !art.SourceChanged {
+			if art.SourceChanged {
+				continue
+			}
+			matchesErasedSource := (art.OriginThreadID != "" && erasedIDSet[art.OriginThreadID]) ||
+				(erasedConversationScope && art.OriginThreadID == "")
+			if matchesErasedSource {
 				art.SourceChanged = true
 				if rev, rErr := domain.NextRevision(art.Revision); rErr == nil {
 					art.Revision = rev
@@ -201,12 +223,12 @@ func (s *Store) CommitDerivedOutputIfGenerationCurrent(capturedGeneration int64,
 
 // ManagedBackup carries an owner epoch, erasure watermark, and explicit expiry (PRV-009, PRV-017, PRV-019).
 type ManagedBackup struct {
-	BackupID          string    `json:"backup_id"`
-	OwnerEpoch        int64     `json:"owner_epoch"`
-	ErasureWatermark  int64     `json:"erasure_watermark"`
-	CreatedAt         string    `json:"created_at"`
-	ExpiresAt         string    `json:"expires_at"`
-	EncryptedSnapshot []byte    `json:"encrypted_snapshot"`
+	BackupID          string `json:"backup_id"`
+	OwnerEpoch        int64  `json:"owner_epoch"`
+	ErasureWatermark  int64  `json:"erasure_watermark"`
+	CreatedAt         string `json:"created_at"`
+	ExpiresAt         string `json:"expires_at"`
+	EncryptedSnapshot []byte `json:"encrypted_snapshot"`
 }
 
 // ExportManagedBackup seals a backup envelope under the active vault key with an

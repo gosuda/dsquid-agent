@@ -7,6 +7,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -43,7 +44,15 @@ type Server struct {
 // bundled WASI preview1 gentle-pacing scheduling plugin fixture (PLG-006).
 func NewServer(st *store.Store, dal *dalgona.Adapter, ownerToken, staticDir string) *Server {
 	ph := plugins.NewHost(2)
-	installBundledVettedPlugin(ph)
+	defaultTaskID := ""
+	defaultRev := int64(1)
+	if st != nil {
+		if snap, err := st.Snapshot(); err == nil && len(snap.Tasks) > 0 {
+			defaultTaskID = snap.Tasks[0].ID
+			defaultRev = snap.Tasks[0].Revision
+		}
+	}
+	_ = plugins.InstallBundledGentlePacingPlugin(ph, defaultTaskID, defaultRev)
 	return &Server{
 		store:      st,
 		dalgona:    dal,
@@ -54,29 +63,25 @@ func NewServer(st *store.Store, dal *dalgona.Adapter, ownerToken, staticDir stri
 	}
 }
 
-func installBundledVettedPlugin(ph *plugins.Host) {
-	propJSON := `{"summary":"WASI preview1 gentle pacing proposal (vetted bundled fixture; 0 host FS/env/socket handles)","placements":[{"task_id":"30000000-0000-4000-8000-000000000001","base_revision":1,"start_at":"2026-12-25T10:00:00+09:00","end_at":"2026-12-25T10:30:00+09:00","reason":"30m low-transition block placed before afternoon pairing while keeping recovery intact"}]}`
-	wasm := plugins.BuildWASIStdoutModule(propJSON, "")
-	manifest := plugins.ManifestV1{
-		PackageID:            "agenda.plugin.gentle-pacing",
-		PackageVersion:       "1.0.0",
-		SourceOrigin:         "first-party-bundled-fixture",
-		ArtifactDigest:       plugins.ComputeArtifactDigest(wasm),
-		Kind:                 plugins.KindExecutablePlugin,
-		Runtime:              plugins.RuntimeWASIPreview1,
-		HostABI:              plugins.HostABIV1,
-		Operations:           []plugins.OperationDecl{{Name: "propose_pacing", InputSchemaDigest: "sha256:v1-in", OutputSchemaDigest: "sha256:v1-out"}},
-		RequiredCapabilities: []string{"tasks.read_selection", "plan.submit_proposal"},
-		Limits: plugins.ResourceLimits{
-			MaxArtifactBytes: 64 * 1024,
-			MaxMemoryPages:   4,
-			MaxTimeoutMs:     250,
-			MaxInputBytes:    32 * 1024,
-			MaxOutputBytes:   32 * 1024,
-			MaxStderrBytes:   4 * 1024,
-		},
+func decodeBoundedJSON(body io.Reader, maxBytes int64, limitMsg, invalidMsg string, dst any) error {
+	limited := io.LimitReader(body, maxBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return domain.NewError(domain.ErrInvalidInput, invalidMsg)
 	}
-	_ = ph.Install(manifest, wasm, []string{"tasks.read_selection", "plan.submit_proposal"})
+	if int64(len(raw)) > maxBytes {
+		return domain.NewError(domain.ErrResourceLimit, limitMsg)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return domain.NewError(domain.ErrInvalidInput, invalidMsg)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return domain.NewError(domain.ErrInvalidInput, invalidMsg+" (trailing tokens forbidden)")
+	}
+	return nil
 }
 
 // Handler returns an http.Handler with strict body caps and bearer authentication.
@@ -126,10 +131,10 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 			protocol.OpFocusResume, protocol.OpFocusExtend, protocol.OpFocusStop,
 			protocol.OpSupportStart, protocol.OpSupportStop, protocol.OpQuietSet,
 			protocol.OpEventCreate, protocol.OpEventMove, protocol.OpBlockCreate,
-			protocol.OpBlockDelete, protocol.OpGoalCreate, protocol.OpGoalTransition,
-			protocol.OpPlanDisrupt, protocol.OpPlanAccept, protocol.OpCheckpointSave,
-			protocol.OpArtifactSave, protocol.OpMemorySave, protocol.OpMemoryForget,
-			protocol.OpPriorityReject,
+			protocol.OpBlockMove, protocol.OpBlockDelete, protocol.OpGoalCreate,
+			protocol.OpGoalTransition, protocol.OpPlanDisrupt, protocol.OpPlanAccept,
+			protocol.OpCheckpointSave, protocol.OpArtifactSave, protocol.OpMemorySave,
+			protocol.OpMemoryForget, protocol.OpPriorityReject,
 		},
 	})
 }
@@ -201,20 +206,12 @@ func (s *Server) handleAssist(w http.ResponseWriter, r *http.Request) {
 			"Dalgona assistant disabled; manual task, calendar, and Mindful controls remain fully usable"))
 		return
 	}
-	limited := io.LimitReader(r.Body, 32*1024+1)
-	raw, err := io.ReadAll(limited)
-	if err != nil || len(raw) > 32*1024 {
-		writeDomainError(w, domain.NewError(domain.ErrResourceLimit, "assist request exceeds 32 KiB limit"))
-		return
-	}
 	var req struct {
 		Prompt      string                 `json:"prompt"`
 		Involvement domain.InvolvementMode `json:"involvement"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid assist request envelope"))
+	if err := decodeBoundedJSON(r.Body, 32*1024, "assist request exceeds 32 KiB limit", "invalid assist request envelope", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	resp, askErr := s.dalgona.AskBounded(r.Context(), req.Prompt, req.Involvement, time.Now().UTC())
@@ -226,22 +223,14 @@ func (s *Server) handleAssist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResearch(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 64*1024+1)
-	raw, err := io.ReadAll(limited)
-	if err != nil || len(raw) > 64*1024 {
-		writeDomainError(w, domain.NewError(domain.ErrResourceLimit, "research request exceeds 64 KiB limit"))
-		return
-	}
 	var req struct {
 		Topic       string                     `json:"topic"`
 		Involvement domain.InvolvementMode     `json:"involvement"`
 		Sources     []dalgona.ResearchDocument `json:"sources"`
 		SaveToStore bool                       `json:"save_to_store"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid research request envelope"))
+	if err := decodeBoundedJSON(r.Body, 64*1024, "research request exceeds 64 KiB limit", "invalid research request envelope", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	capturedGen := s.store.ErasureGeneration()
@@ -260,20 +249,12 @@ func (s *Server) handleResearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleICSImportPreview(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, calendar.MaxImportBytes+1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil || len(raw) > calendar.MaxImportBytes+512 {
-		writeDomainError(w, domain.NewError(domain.ErrResourceLimit, "import stream exceeds 10 MiB ceiling"))
-		return
-	}
 	var req struct {
 		ImportSourceID string `json:"import_source_id"`
 		ICSContent     string `json:"ics_content"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import preview request"))
+	if err := decodeBoundedJSON(r.Body, calendar.MaxImportBytes+512, "import stream exceeds 10 MiB ceiling", "invalid import preview request", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	prev, prevErr := s.store.PreviewICSImport(req.ImportSourceID, []byte(req.ICSContent))
@@ -285,20 +266,12 @@ func (s *Server) handleICSImportPreview(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleICSImportCommit(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 16*1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read commit request"))
-		return
-	}
 	var req struct {
 		PreviewID    string `json:"preview_id"`
 		SourceDigest string `json:"source_digest"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import commit request"))
+	if err := decodeBoundedJSON(r.Body, 16*1024, "import commit request exceeds 16 KiB limit", "invalid import commit request", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	auth := protocol.AuthContext{
@@ -316,19 +289,11 @@ func (s *Server) handleICSImportCommit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleICSImportUndo(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 16*1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read undo request"))
-		return
-	}
 	var req struct {
 		BatchID string `json:"batch_id"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import undo request"))
+	if err := decodeBoundedJSON(r.Body, 16*1024, "import undo request exceeds 16 KiB limit", "invalid import undo request", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	if err := s.store.UndoICSImportBatch(req.BatchID); err != nil {
@@ -359,21 +324,17 @@ func (s *Server) handleArchiveExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleErasure(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 16*1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read erasure request"))
-		return
-	}
 	var req struct {
 		ScopeID                 string            `json:"scope_id"`
 		Targets                 []protocol.Target `json:"targets"`
 		PairedDeviceOnline      bool              `json:"paired_device_online"`
 		AuthorizeProviderDelete bool              `json:"authorize_provider_delete"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || len(req.Targets) == 0 {
+	if err := decodeBoundedJSON(r.Body, 16*1024, "erasure request exceeds 16 KiB limit", "invalid erasure request", &req); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if len(req.Targets) == 0 {
 		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "erasure request requires at least one target"))
 		return
 	}
@@ -399,19 +360,15 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleBundleIssue(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 8*1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read bundle request"))
-		return
-	}
 	var req struct {
 		DeviceID     string `json:"device_id"`
 		CoverageDays int    `json:"coverage_days"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || req.DeviceID == "" {
+	if err := decodeBoundedJSON(r.Body, 8*1024, "bundle request exceeds 8 KiB limit", "invalid bundle request", &req); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if req.DeviceID == "" {
 		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "bundle request requires device_id"))
 		return
 	}
@@ -444,26 +401,21 @@ func (s *Server) handlePluginsList(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePluginInvoke(w http.ResponseWriter, r *http.Request) {
-	limited := io.LimitReader(r.Body, 32*1024)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read plugin invocation"))
-		return
-	}
 	var req struct {
 		PackageID string `json:"package_id"`
 		Operation string `json:"operation"`
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid plugin invocation envelope"))
+	if err := decodeBoundedJSON(r.Body, 32*1024, "plugin invocation exceeds 32 KiB limit", "invalid plugin invocation envelope", &req); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	snap, err := s.store.Snapshot()
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if req.PackageID == plugins.BundledGentlePacingPackageID && len(snap.Tasks) > 0 {
+		_ = plugins.RefreshBundledGentlePacingPlugin(s.pluginHost, snap.Tasks[0].ID, snap.Tasks[0].Revision)
 	}
 	revMap := make(map[string]int64, len(snap.Tasks))
 	taskInputs := make([]plugins.SelectedTaskInput, 0, len(snap.Tasks))

@@ -198,8 +198,8 @@ func (s *Store) Vault() *EnvelopeVault     { return s.vault }
 func (s *Store) Focus() *focus.Manager     { return s.focusMgr }
 func (s *Store) Support() *support.Catalog { return s.supportCat }
 func (s *Store) Notify() *notify.Engine    { return s.notifyEng }
-func (s *Store) ActiveEpoch() int64        { return s.activeEpoch }
-func (s *Store) EpochHMACKey() []byte      { return append([]byte(nil), s.epochKey...) }
+func (s *Store) ActiveEpoch() int64        { s.mu.Lock(); defer s.mu.Unlock(); return s.activeEpoch }
+func (s *Store) EpochHMACKey() []byte      { s.mu.Lock(); defer s.mu.Unlock(); return append([]byte(nil), s.epochKey...) }
 func (s *Store) ErasureGeneration() int64  { s.mu.Lock(); defer s.mu.Unlock(); return s.erasureGen }
 
 func (s *Store) SetAIStatus(status string) {

@@ -8,7 +8,7 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 )
 
-func TestQ1ICSImportCommitUndoPreservingEditsAndPortableArchive(t *testing.T) {
+func TestQ1ICSImportCommitUndoReimportAndPortableArchive(t *testing.T) {
 	st, err := Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -64,7 +64,7 @@ func TestQ1ICSImportCommitUndoPreservingEditsAndPortableArchive(t *testing.T) {
 		t.Fatalf("unexpected archive content: %+v", arch)
 	}
 
-	// Undo batch before edits succeeds cleanly (DOM-013, CAL-017)
+	// Undo batch before edits succeeds cleanly AND clears source fingerprints so re-importing works! (DOM-013, CAL-017)
 	if err := st.UndoICSImportBatch(batch.BatchID); err != nil {
 		t.Fatalf("undo batch: %v", err)
 	}
@@ -76,9 +76,14 @@ func TestQ1ICSImportCommitUndoPreservingEditsAndPortableArchive(t *testing.T) {
 		t.Fatalf("expected imported records removed after undo, got tasks=%d events=%d", len(snapAfterUndo.Tasks), len(snapAfterUndo.Events))
 	}
 
+	// Re-previewing the exact same source ("ics-source-1") after undo MUST map both records again rather than marking duplicate!
+	prevRetry, err := st.PreviewICSImport("ics-source-1", []byte(icsPayload))
+	if err != nil || prevRetry.MappedCount != 2 || prevRetry.DuplicateCount != 0 {
+		t.Fatalf("expected undone .ics source re-mappable (2 mapped, 0 duplicate), got %+v err=%v", prevRetry, err)
+	}
+
 	// Verify DOM-013 protection: if user edits an imported task, batch undo refuses to clobber the user's newer edit!
-	prev2, _ := st.PreviewICSImport("ics-source-2", []byte(icsPayload))
-	batch2, err := st.CommitICSImport(auth, prev2.PreviewID, prev2.SourceDigest)
+	batch2, err := st.CommitICSImport(auth, prevRetry.PreviewID, prevRetry.SourceDigest)
 	if err != nil {
 		t.Fatalf("second commit: %v", err)
 	}

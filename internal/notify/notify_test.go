@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +41,7 @@ func TestReminderAdmissionCoalescingBundlePartialInstallAndRebootSuspension(t *t
 		t.Fatalf("snooze failed: %+v err=%v", snoozed, err)
 	}
 
-	// NOT-011..NOT-015: Issue 7-day bundle (>7 days rejected), test partial install, local tombstone survival, and reboot suspension
+	// NOT-011..NOT-015: Issue 7-day bundle (>7 days rejected), test tampering rejection, partial install, local tombstone survival, and reboot suspension
 	hmacKey := []byte("0123456789abcdef0123456789abcdef")
 	if _, err := eng.IssueScheduleBundle("b-bad", "android-pixel", 1, 1, 1, 8, hmacKey, now); domain.CodeOf(err) != domain.ErrInvalidInput {
 		t.Fatalf("expected >7 day bundle rejected, got %v", err)
@@ -51,13 +52,34 @@ func TestReminderAdmissionCoalescingBundlePartialInstallAndRebootSuspension(t *t
 	}
 
 	bridge := NewPairedDeviceBridge("android-pixel", hmacKey, "boot-a")
+
+	// Tampering with an occurrence's NotBefore or Summary inside a signed bundle MUST fail HMAC check!
+	tampered := *bundle1
+	tampered.Occurrences = append([]Occurrence(nil), bundle1.Occurrences...)
+	tampered.Occurrences[0].NotBefore = tampered.Occurrences[0].NotBefore.Add(5 * time.Minute)
+	if _, err := bridge.AcceptBundle(&tampered, 90, nil); domain.CodeOf(err) != domain.ErrUnauthenticated {
+		t.Fatalf("expected tampered occurrence in bundle rejected with ErrUnauthenticated, got %v", err)
+	}
+
 	st, err := bridge.AcceptBundle(bundle1, 100, map[string]bool{})
 	if err != nil || st != InstallComplete {
 		t.Fatalf("expected installed_complete, got %s err=%v", st, err)
 	}
 
-	// Local offline suppression survives newer bundle refresh (NOT-013, NOT-A09)
+	// Exercise concurrent callbacks and local suppression under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = bridge.CheckCallbackAdmission("r-appt", "2026-12-25T14:00", 110)
+			_ = bridge.CapabilityReport("healthy")
+		}()
+	}
 	bridge.SuppressLocally("r-appt", "2026-12-25T14:00")
+	wg.Wait()
+
+	// Local offline suppression survives newer bundle refresh (NOT-013, NOT-A09)
 	bundle2, _ := eng.IssueScheduleBundle("b-2", "android-pixel", 1, 2, 1, 7, hmacKey, now)
 	if _, err := bridge.AcceptBundle(bundle2, 120, nil); err != nil {
 		t.Fatalf("accept bundle 2: %v", err)

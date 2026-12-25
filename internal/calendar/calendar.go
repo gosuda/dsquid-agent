@@ -168,6 +168,11 @@ type ExpandedOccurrence struct {
 	Overridden    bool   `json:"overridden"`
 }
 
+func startOfISOWeek(t time.Time) time.Time {
+	offset := (int(t.Weekday()) + 6) % 7 // Monday = 0 .. Sunday = 6
+	return t.AddDate(0, 0, -offset)
+}
+
 // ExpandSeries materializes occurrences within [windowStart, windowEnd], enforcing
 // the 366-day window ceiling and 5,000-occurrence cap (CAL-006).
 func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart, windowEnd string) ([]ExpandedOccurrence, error) {
@@ -206,6 +211,7 @@ func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart,
 		weekdayFilter[wd] = true
 	}
 
+	anchorWeekStart := startOfISOWeek(anchor)
 	out := make([]ExpandedOccurrence, 0, 32)
 	seenKeys := make(map[string]bool)
 	curr := anchor
@@ -220,7 +226,14 @@ func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart,
 		if curr.After(we) {
 			break
 		}
-		if len(weekdayFilter) == 0 || weekdayFilter[curr.Weekday()] {
+
+		weekMatches := true
+		if len(weekdayFilter) > 0 && rule.Freq == FreqWeekly && rule.Interval > 1 {
+			weeksElapsed := int(startOfISOWeek(curr).Sub(anchorWeekStart).Hours()/24) / 7
+			weekMatches = weeksElapsed >= 0 && (weeksElapsed%rule.Interval == 0)
+		}
+
+		if weekMatches && (len(weekdayFilter) == 0 || weekdayFilter[curr.Weekday()]) {
 			generated++
 			key := curr.Format("2006-01-02")
 			seenKeys[key] = true
@@ -228,11 +241,17 @@ func ExpandSeries(seriesID, anchorDate string, rule RecurrenceRule, windowStart,
 				effective := key
 				overridden := false
 				if ov, ok := rule.Overrides[key]; ok {
+					if len(ov) < 10 {
+						return nil, domain.NewFieldError(domain.ErrInvalidLocalTime, "overrides", fmt.Sprintf("invalid override date %q for occurrence %s", ov, key))
+					}
 					effective = ov
 					overridden = true
 				}
 				effTime, parseErr := time.Parse("2006-01-02", effective[:10])
-				if parseErr == nil && !effTime.Before(ws) && !effTime.After(we) {
+				if parseErr != nil {
+					return nil, domain.NewFieldError(domain.ErrInvalidLocalTime, "overrides", fmt.Sprintf("invalid override date %q for occurrence %s", effective, key))
+				}
+				if !effTime.Before(ws) && !effTime.After(we) {
 					if len(out) >= MaxReturnedOccurrences {
 						return out, domain.NewError(domain.ErrResourceLimit, "query exceeded 5000 returned occurrences ceiling")
 					}

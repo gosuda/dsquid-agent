@@ -2,6 +2,7 @@ package store
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,7 +10,7 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 )
 
-func TestEncryptedAtRestReplayErasureFenceAndTombstoneNonReuse(t *testing.T) {
+func TestEncryptedAtRestReplayErasureFenceBlockMoveAndTombstoneNonReuse(t *testing.T) {
 	s, err := Open(":memory:", nil, nil, "dev-1", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -74,13 +75,21 @@ func TestEncryptedAtRestReplayErasureFenceAndTombstoneNonReuse(t *testing.T) {
 		t.Fatalf("expected receipt_body_erased outcome, got %+v", repErased)
 	}
 
-	// DOM-006 / PROD-005: Deleting a time block MUST NOT delete its linked task,
-	// and its tombstoned block ID MUST NOT be reusable!
+	// DOM-006 / PROD-005: Create, move (block.move), and delete a time block without deleting its linked task!
 	blkCreate := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000301","idempotency_key":"00000000-0000-4000-8000-000000000302","operation":"block.create","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000401"},"precondition":{"kind":"absent"},"payload":{"title":"Work block","role":"work","start_at":"2026-12-25T10:00:00+09:00","end_at":"2026-12-25T10:30:00+09:00","task_id":"00000000-0000-4000-8000-000000000201"}}`
 	if r := s.Dispatch(auth, []byte(blkCreate)); r.Outcome != protocol.OutcomeCommitted {
 		t.Fatalf("block create failed: %+v", r)
 	}
-	blkDel := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000303","idempotency_key":"00000000-0000-4000-8000-000000000304","operation":"block.delete","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000401"},"precondition":{"kind":"revision","revision":0},"payload":{}}`
+	blkMove := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000311","idempotency_key":"00000000-0000-4000-8000-000000000312","operation":"block.move","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000401"},"precondition":{"kind":"revision","revision":0},"payload":{"start_at":"2026-12-25T11:00:00+09:00","end_at":"2026-12-25T11:45:00+09:00"}}`
+	if r := s.Dispatch(auth, []byte(blkMove)); r.Outcome != protocol.OutcomeCommitted || *r.CommittedRevision != 1 {
+		t.Fatalf("block move failed: %+v", r)
+	}
+	// Sending absent precondition to block.delete MUST return invalid_envelope cleanly (zero panic!)
+	blkBadPre := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000313","idempotency_key":"00000000-0000-4000-8000-000000000314","operation":"block.delete","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000401"},"precondition":{"kind":"absent"},"payload":{}}`
+	if r := s.Dispatch(auth, []byte(blkBadPre)); r.Outcome != protocol.OutcomeRejected || r.Error.Code != domain.ErrInvalidEnvelope {
+		t.Fatalf("expected block.delete with absent precondition rejected cleanly, got %+v", r)
+	}
+	blkDel := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000303","idempotency_key":"00000000-0000-4000-8000-000000000304","operation":"block.delete","target":{"kind":"block","id":"00000000-0000-4000-8000-000000000401"},"precondition":{"kind":"revision","revision":1},"payload":{}}`
 	if r := s.Dispatch(auth, []byte(blkDel)); r.Outcome != protocol.OutcomeCommitted {
 		t.Fatalf("block delete failed: %+v", r)
 	}
@@ -93,8 +102,14 @@ func TestEncryptedAtRestReplayErasureFenceAndTombstoneNonReuse(t *testing.T) {
 		t.Fatalf("expected linked task intact after block deletion, got tasks=%d err=%v", len(snap.Tasks), err)
 	}
 
-	// PRV-004, PRV-014..PRV-017: Export backup before erasure -> execute scoped erasure while paired phone is offline ->
-	// verify delayed in-flight model output is blocked AND old backup is quarantined!
+	// Save two artifacts: one independent note tied to thread-other, one tied to thread-erased
+	artOther := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000501","idempotency_key":"00000000-0000-4000-8000-000000000502","operation":"artifact.save","target":{"kind":"artifact","id":"00000000-0000-4000-8000-000000000601"},"precondition":{"kind":"absent"},"payload":{"kind":"note","title":"Unrelated Library Note","body":"Independent content","origin_thread_id":"thread-keep"}}`
+	artLinked := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000503","idempotency_key":"00000000-0000-4000-8000-000000000504","operation":"artifact.save","target":{"kind":"artifact","id":"00000000-0000-4000-8000-000000000602"},"precondition":{"kind":"absent"},"payload":{"kind":"brief","title":"Derived Thread Brief","body":"Derived content","origin_thread_id":"thread-erase"}}`
+	_ = s.Dispatch(auth, []byte(artOther))
+	_ = s.Dispatch(auth, []byte(artLinked))
+
+	// PRV-004, PRV-014..PRV-017: Export backup before erasure -> execute scoped erasure on task ->
+	// verify unrelated artifacts are NOT falsely marked source_changed!
 	bkpBefore, err := s.ExportManagedBackup(24 * time.Hour)
 	if err != nil {
 		t.Fatalf("export backup: %v", err)
@@ -108,6 +123,15 @@ func TestEncryptedAtRestReplayErasureFenceAndTombstoneNonReuse(t *testing.T) {
 	if !erasureRcpt.LocalCompleted || erasureRcpt.PairedDeviceStatus != "pending_device_ack" {
 		t.Fatalf("expected separate local completion vs pending offline phone status (PRV-016), got %+v", erasureRcpt)
 	}
+	if len(erasureRcpt.MarkedSourceChangedArts) != 0 {
+		t.Fatalf("erasing an unrelated task should not mark unrelated Library artifacts source_changed, got %+v", erasureRcpt.MarkedSourceChangedArts)
+	}
+
+	// Erasing thread-erase marks ONLY the linked artifact source_changed while keeping thread-keep clean!
+	threadRcpt, err := s.ExecuteScopedErasure("scope-thread", []protocol.Target{{Kind: "conversation", ID: "thread-erase"}}, true, false)
+	if err != nil || len(threadRcpt.MarkedSourceChangedArts) != 1 || threadRcpt.MarkedSourceChangedArts[0] != "00000000-0000-4000-8000-000000000602" {
+		t.Fatalf("expected only matching thread artifact marked source_changed, got %+v err=%v", threadRcpt, err)
+	}
 
 	// In-flight model output captured at old generation MUST be rejected (PRV-A03)
 	staleErr := s.CommitDerivedOutputIfGenerationCurrent(inFlightGen, domain.Artifact{ID: "art-stale", Title: "Stale summary"})
@@ -119,6 +143,19 @@ func TestEncryptedAtRestReplayErasureFenceAndTombstoneNonReuse(t *testing.T) {
 	if restoreErr := s.VerifyBackupRestoreEligibility(bkpBefore, time.Now().UTC()); domain.CodeOf(restoreErr) != domain.ErrStateConflict {
 		t.Fatalf("expected pre-erasure backup quarantined, got %v", restoreErr)
 	}
+
+	// Verify concurrent ActiveEpoch + RetireEpoch synchronization under -race
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(step int64) {
+			defer wg.Done()
+			_ = s.ActiveEpoch()
+			_ = s.EpochHMACKey()
+			_ = s.RetireEpoch(step + 1)
+		}(int64(i))
+	}
+	wg.Wait()
 
 	if len(StorageDataInventory()) != 10 {
 		t.Fatal("expected 10 storage data inventory classes")

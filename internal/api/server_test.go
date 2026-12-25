@@ -43,6 +43,26 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingQ1WASIPluginAndErasureRoutes(t
 		t.Fatalf("expected 200 timeline with stale coverage marker, got %d: %s", recTl.Code, recTl.Body.String())
 	}
 
+	// Oversized JSON body MUST return 413 Request Entity Too Large (API-014)
+	hugeBundle := `{"device_id":"` + strings.Repeat("x", 9000) + `"}`
+	reqHuge := httptest.NewRequest(http.MethodPost, "/api/v1/bundles/issue", bytes.NewBufferString(hugeBundle))
+	reqHuge.Header.Set("Authorization", authHdr)
+	recHuge := httptest.NewRecorder()
+	h.ServeHTTP(recHuge, reqHuge)
+	if recHuge.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized bundle body, got %d: %s", recHuge.Code, recHuge.Body.String())
+	}
+
+	// Trailing concatenated JSON MUST return 400 Bad Request
+	trailingBody := `{"device_id":"android-companion"}{"device_id":"extra"}`
+	reqTrail := httptest.NewRequest(http.MethodPost, "/api/v1/bundles/issue", bytes.NewBufferString(trailingBody))
+	reqTrail.Header.Set("Authorization", authHdr)
+	recTrail := httptest.NewRecorder()
+	h.ServeHTTP(recTrail, reqTrail)
+	if recTrail.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing concatenated JSON, got %d: %s", recTrail.Code, recTrail.Body.String())
+	}
+
 	// Remote companion requesting focus stop returns pending_owner instead of claiming immediate silence (UX-009, API-011)
 	stopCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000701","idempotency_key":"00000000-0000-4000-8000-000000000702","operation":"focus.stop","target":{"kind":"focus_session","id":"00000000-0000-4000-8000-000000000703"},"precondition":{"kind":"revision","revision":0},"payload":{}}`
 	reqRemote := httptest.NewRequest(http.MethodPost, "/api/v1/commands", bytes.NewBufferString(stopCmd))
@@ -81,18 +101,27 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingQ1WASIPluginAndErasureRoutes(t
 		t.Fatalf("expected busy export with private prep stripped, got code=%d body=%s", recExp.Code, recExp.Body.String())
 	}
 
-	// X1 WASI preview1 sandboxed plugin invocation against live seeded task revision 1
+	// Advance seeded task 1 revision (1 -> 2) via task.start, then verify WASI pacing plugin still succeeds cleanly!
+	startTaskCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000711","idempotency_key":"00000000-0000-4000-8000-000000000712","operation":"task.start","target":{"kind":"task","id":"30000000-0000-4000-8000-000000000001"},"precondition":{"kind":"revision","revision":1},"payload":{}}`
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/commands", bytes.NewBufferString(startTaskCmd))
+	reqStart.Header.Set("Authorization", authHdr)
+	recStart := httptest.NewRecorder()
+	h.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("expected task.start 200, got %d: %s", recStart.Code, recStart.Body.String())
+	}
+
 	reqPlug := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/invoke", bytes.NewBufferString(`{"package_id":"agenda.plugin.gentle-pacing","operation":"propose_pacing"}`))
 	reqPlug.Header.Set("Authorization", authHdr)
 	recPlug := httptest.NewRecorder()
 	h.ServeHTTP(recPlug, reqPlug)
 	if recPlug.Code != http.StatusOK {
-		t.Fatalf("expected 200 WASI plugin proposal, got %d: %s", recPlug.Code, recPlug.Body.String())
+		t.Fatalf("expected 200 WASI plugin proposal after task revision advance, got %d: %s", recPlug.Code, recPlug.Body.String())
 	}
 	var plugProp plugins.GuestProposalOutput
 	_ = json.Unmarshal(recPlug.Body.Bytes(), &plugProp)
-	if len(plugProp.Placements) != 1 {
-		t.Fatalf("expected 1 WASI placement, got %+v", plugProp)
+	if len(plugProp.Placements) != 1 || plugProp.Placements[0].BaseRevision != 2 {
+		t.Fatalf("expected 1 WASI placement at revision 2, got %+v", plugProp)
 	}
 
 	// G1 Bounded Research-to-Brief route blocks SSRF while admitting HTTPS W3C source

@@ -15,26 +15,27 @@ import (
 // containing all user-owned meaning while quarantining live secrets and queued
 // external effects (PROD-006, CAL-018, PRV-019).
 type PortableArchive struct {
-	ArchiveFormatVersion string                      `json:"archive_format_version"`
-	ExportedAt           string                      `json:"exported_at"`
-	OriginOwnerEpoch     int64                       `json:"origin_owner_epoch"`
-	QuarantinedEffects   int                         `json:"quarantined_effects"`
-	LiveSecretsIncluded  bool                        `json:"live_secrets_included"` // Always false (PRV-019)
-	Snapshot             Snapshot                    `json:"snapshot"`
-	ICSExport            calendar.ExportResult       `json:"ics_export"`
-	FidelityLimits       []string                    `json:"fidelity_limits"`
+	ArchiveFormatVersion string                `json:"archive_format_version"`
+	ExportedAt           string                `json:"exported_at"`
+	OriginOwnerEpoch     int64                 `json:"origin_owner_epoch"`
+	QuarantinedEffects   int                   `json:"quarantined_effects"`
+	LiveSecretsIncluded  bool                  `json:"live_secrets_included"` // Always false (PRV-019)
+	Snapshot             Snapshot              `json:"snapshot"`
+	ICSExport            calendar.ExportResult `json:"ics_export"`
+	FidelityLimits       []string              `json:"fidelity_limits"`
 }
 
 // ImportBatchReceipt records an undoable local import batch before external publication (DOM-013, CAL-017).
 type ImportBatchReceipt struct {
-	BatchID          string   `json:"batch_id"`
-	PreviewID        string   `json:"preview_id"`
-	ImportSourceID   string   `json:"import_source_id"`
-	CreatedTaskIDs   []string `json:"created_task_ids"`
-	CreatedEventIDs  []string `json:"created_event_ids"`
-	Published        bool     `json:"published"`
-	Undone           bool     `json:"undone"`
-	CommittedAt      string   `json:"committed_at"`
+	BatchID           string   `json:"batch_id"`
+	PreviewID         string   `json:"preview_id"`
+	ImportSourceID    string   `json:"import_source_id"`
+	CreatedTaskIDs    []string `json:"created_task_ids"`
+	CreatedEventIDs   []string `json:"created_event_ids"`
+	CreatedSourceKeys []string `json:"created_source_keys,omitempty"`
+	Published         bool     `json:"published"`
+	Undone            bool     `json:"undone"`
+	CommittedAt       string   `json:"committed_at"`
 }
 
 // BuildPortableArchive exports a complete, human-readable JSON + RFC 5545 .ics
@@ -127,14 +128,15 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 
 	now := time.Now().UTC()
 	batch := &ImportBatchReceipt{
-		BatchID:         uuid.NewString(),
-		PreviewID:       prev.PreviewID,
-		ImportSourceID:  prev.ImportSourceID,
-		CreatedTaskIDs:  make([]string, 0),
-		CreatedEventIDs: make([]string, 0),
-		Published:       false,
-		Undone:          false,
-		CommittedAt:     now.Format(time.RFC3339),
+		BatchID:           uuid.NewString(),
+		PreviewID:         prev.PreviewID,
+		ImportSourceID:    prev.ImportSourceID,
+		CreatedTaskIDs:    make([]string, 0),
+		CreatedEventIDs:   make([]string, 0),
+		CreatedSourceKeys: make([]string, 0),
+		Published:         false,
+		Undone:            false,
+		CommittedAt:       now.Format(time.RFC3339),
 	}
 
 	fingerprints, err := s.loadImportedSourceFingerprintsTx(tx)
@@ -194,6 +196,7 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 			batch.CreatedEventIDs = append(batch.CreatedEventIDs, ev.ID)
 		}
 		fingerprints[entry.StableSourceKey] = entry.Title + "|" + entry.StartValue + "|" + entry.EndValue
+		batch.CreatedSourceKeys = append(batch.CreatedSourceKeys, entry.StableSourceKey)
 	}
 
 	if err := s.putAggregateTx(tx, "import_fingerprints", "global", 0, false, fingerprints, now); err != nil {
@@ -210,7 +213,8 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 
 // UndoICSImportBatch compensates a local import batch before publication, checking
 // that every imported item is still at revision 0 so later user edits are never
-// silently overwritten (DOM-013, CAL-017).
+// silently overwritten, and removes the batch's source fingerprints so the stream
+// can be re-previewed and re-imported later (DOM-013, CAL-017).
 func (s *Store) UndoICSImportBatch(batchID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,7 +236,8 @@ func (s *Store) UndoICSImportBatch(batchID string) error {
 		return nil
 	}
 
-	nowStr := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
 	for _, tkID := range batch.CreatedTaskIDs {
 		var tk domain.Task
 		if err := s.loadAggregateAtRevisionTx(tx, "task", tkID, 0, &tk); err != nil {
@@ -252,8 +257,21 @@ func (s *Store) UndoICSImportBatch(batchID string) error {
 		}
 	}
 
+	if len(batch.CreatedSourceKeys) > 0 {
+		fingerprints, err := s.loadImportedSourceFingerprintsTx(tx)
+		if err != nil {
+			return err
+		}
+		for _, k := range batch.CreatedSourceKeys {
+			delete(fingerprints, k)
+		}
+		if err := s.putAggregateTx(tx, "import_fingerprints", "global", 0, false, fingerprints, now); err != nil {
+			return err
+		}
+	}
+
 	batch.Undone = true
-	if err := s.putAggregateTx(tx, "import_batch", batch.BatchID, 1, false, batch, time.Now().UTC()); err != nil {
+	if err := s.putAggregateTx(tx, "import_batch", batch.BatchID, 1, false, batch, now); err != nil {
 		return err
 	}
 	return tx.Commit()
