@@ -1,65 +1,116 @@
-name: specs
+name: Specifications & CI
 
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: specs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   spec-contracts:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - name: Install Python 3.13
-        run: uv python install 3.13
-      - name: Sync check environment
+      - name: Check out the specification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.9"
+          python-version: "3.13"
+          enable-cache: false
+      - name: Install locked specification tools
         run: uv sync --frozen
-      - name: Check specification contracts
+      - name: Check requirements, links and examples
         run: uv run python scripts/check_specs.py
-      - name: Lint specification check scripts
+      - name: Lint specification tooling
         run: uv run ruff check .
-      - name: Check Python formatting
+      - name: Check formatting
         run: uv run ruff format --check .
-      - name: Type-check specification scripts
+      - name: Check types
         run: uv run pyright
 
-  go-core-tui-gui:
-    runs-on: ubuntu-latest
+  go-test-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          go-version-file: "go.mod"
-      - name: Install headless Linux display headers for Gio desktop GUI
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - name: Install Linux display and Vulkan headers for Gio GUI
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libx11-dev \
-            libx11-xcb-dev libxkbcommon-x11-dev libgles2-mesa-dev \
-            libegl1-mesa-dev libvulkan-dev libxcursor-dev
-      - name: Run Go core, encrypted store, WASI plugin host, Q1 migration, TUI, and Gio GUI tests
+            gcc \
+            pkg-config \
+            libegl-dev \
+            libgles-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcursor-dev \
+            libxfixes-dev
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify Go modules
         run: |
           go mod download
-          go test -count=1 -race ./...
-          go build ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
+          go mod verify
+      - name: Run Go race tests
+        run: go test -count=1 -race ./...
+      - name: Build CLI, TUI, and native Gio GUI binaries
+        run: |
+          mkdir -p "${RUNNER_TEMP:-/tmp}/agenda-bin"
+          go build -o "${RUNNER_TEMP:-/tmp}/agenda-bin/" ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
 
-  web-client:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
+  web-test-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - name: Install, test, and build Web client
-        run: |
-          npm install
-          npm test
-          npm run build
+      - name: Install Web dependencies
+        working-directory: web
+        run: npm install --no-audit --no-fund
+      - name: Run Web tests and production build
+        working-directory: web
+        run: npm test && npm run build

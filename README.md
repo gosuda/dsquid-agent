@@ -99,24 +99,37 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
 
 ## Run and verify
 
-Run the unified verification runner across Python specification checks, Go race
-tests and binaries, and Web Vitest + Vite builds:
+Run the unified verification runner across Python specification and CI workflow
+checks, Go race tests and binaries, and Web Vitest + Vite builds:
 
 ```sh
 ./scripts/verify_all.sh
 ```
 
-To enable multi-surface Go + Gio + Web jobs in GitHub Actions locally using a
-`workflow`-scoped credential, copy `scripts/ci-specs-extended.yml` to
-`.github/workflows/specs.yml`.
+`scripts/ci-specs-extended.yml` defines the SHA-pinned, SHA-256-verified
+`ubuntu-24.04` GitHub Actions workflow (`spec-contracts`, `go-test-race` for
+`go test -count=1 -race ./...` and `./cmd/agenda*` builds with Linux Gio/Vulkan
+headers, and `web-test-and-build` for `npm test && npm run build`), validated on
+every pull request by `scripts/check_ci_workflow.py`. Because GitHub restricts
+`.github/workflows/*` edits to credentials carrying the `workflow` scope,
+activate the extended workflow in `.github/workflows/specs.yml` locally with a
+`workflow`-scoped credential:
+
+```sh
+cp scripts/ci-specs-extended.yml .github/workflows/specs.yml
+git commit -m "ci(actions): activate Go race and Web jobs in specs workflow" .github/workflows/specs.yml
+git push
+```
 
 Or run each surface individually:
 
-Specification checks (Python 3.13 or later and [uv](https://docs.astral.sh/uv/)):
+Specification and CI workflow contract checks (Python 3.13 or later and
+[uv](https://docs.astral.sh/uv/)):
 
 ```sh
 uv sync --frozen
 uv run python scripts/check_specs.py
+uv run python scripts/check_ci_workflow.py --self-test
 uv run ruff check .
 uv run ruff format --check .
 uv run pyright
@@ -126,7 +139,7 @@ Go core, WASI plugin host, TUI, and native Gio GUI (pass `-db agenda.sqlite` on
 any surface to share the encrypted store via `agenda.sqlite.keys`):
 
 ```sh
-go test -race ./...
+go test -count=1 -race ./...
 go run ./cmd/agenda-tui -db agenda.sqlite
 go run ./cmd/agenda-gui -db agenda.sqlite
 AGENDA_OWNER_TOKEN="$(openssl rand -hex 32)" go run ./cmd/agenda -addr 127.0.0.1:8480 -db agenda.sqlite

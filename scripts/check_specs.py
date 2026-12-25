@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -15,9 +16,17 @@ from urllib.parse import unquote, urlsplit
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import ValidationError
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.check_ci_workflow import (  # noqa: E402
+    WorkflowContractError,
+    check_ci_workflows,
+)
+
 type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
-ROOT = Path(__file__).resolve().parents[1]
 PREFIXES = {
     "product": "PROD",
     "architecture": "ARC",
@@ -310,9 +319,14 @@ def main() -> None:
     elif read_json(register_path) != expected:
         raise SpecError("Requirement register differs; review and regenerate it")
     fixture_count, domain_count = check_fixtures(requirements)
+    try:
+        ci_job_count, ci_pin_count = check_ci_workflows(ROOT)
+    except WorkflowContractError as exc:
+        raise SpecError(str(exc)) from exc
     print(
         f"PASS: {len(documents)} Markdown files, {len(requirements)} requirements, "
-        f"{len(cases)} acceptance cases, {fixture_count} structural fixtures."
+        f"{len(cases)} acceptance cases, {fixture_count} structural fixtures, "
+        f"{ci_job_count} CI jobs ({ci_pin_count} SHA-pinned actions)."
     )
     print(
         f"NOT RUN: all runtime acceptance cases and {domain_count} "
