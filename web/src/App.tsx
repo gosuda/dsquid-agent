@@ -12,7 +12,11 @@ import {
   type InvolvementMode,
   type RSVPState,
 } from './lib/wire';
-import { AgendaHostClient, type HostCheckpointRecord } from './lib/client';
+import {
+  AgendaHostClient,
+  validateLocalHostBaseUrl,
+  type HostCheckpointRecord,
+} from './lib/client';
 
 type SurfaceKey = 'today' | 'conversations' | 'plans' | 'library';
 
@@ -241,7 +245,9 @@ export function App(): React.JSX.Element {
 
   // Live Go Host API Pairing (ARC-010, API-002) with graceful Offline Standalone Core fallback
   const [hostModalOpen, setHostModalOpen] = useState<boolean>(false);
+  const [hostBaseUrlDraft, setHostBaseUrlDraft] = useState<string>('');
   const [hostTokenDraft, setHostTokenDraft] = useState<string>('');
+  const [hostPairError, setHostPairError] = useState<string>('');
   const [hostClient, setHostClient] = useState<AgendaHostClient | null>(null);
   const [ownerEpoch, setOwnerEpoch] = useState<number>(1);
 
@@ -337,15 +343,13 @@ export function App(): React.JSX.Element {
     const snap = await client.fetchSnapshot();
     setOwnerEpoch(snap.owner_epoch);
     setErasureGen(snap.erasure_generation);
-    setTasks(snap.tasks);
-    setEvents(snap.events);
-    setBlocks(snap.blocks);
-    setGoals(snap.goals);
-    if (snap.checkpoints && snap.checkpoints.length > 0) {
-      setCheckpoints(snap.checkpoints);
-    }
+    setTasks(snap.tasks ?? []);
+    setEvents(snap.events ?? []);
+    setBlocks(snap.blocks ?? []);
+    setGoals(snap.goals ?? []);
+    setCheckpoints(snap.checkpoints ?? []);
     setArtifacts(
-      snap.artifacts.map((a) => ({
+      (snap.artifacts ?? []).map((a) => ({
         id: a.id,
         revision: a.revision,
         kind: a.kind,
@@ -357,16 +361,14 @@ export function App(): React.JSX.Element {
       })),
     );
     setMemories(
-      snap.memories.map((m) => ({
+      (snap.memories ?? []).map((m) => ({
         id: m.id,
         revision: m.revision,
         statement: m.statement,
         source: m.source,
       })),
     );
-    if (snap.latest_proposal) {
-      setProposal(snap.latest_proposal);
-    }
+    setProposal(snap.latest_proposal ?? null);
   }, []);
 
   const openQuietRestModal = useCallback((): void => {
@@ -397,6 +399,7 @@ export function App(): React.JSX.Element {
     if (document.activeElement instanceof HTMLElement) {
       modalOpenerRef.current = document.activeElement;
     }
+    setHostPairError('');
     setHostModalOpen(true);
   }, []);
 
@@ -445,10 +448,16 @@ export function App(): React.JSX.Element {
     e.preventDefault();
     const trimmed = hostTokenDraft.trim();
     if (!trimmed) {
-      setStatusMessage('Enter your local AGENDA_OWNER_TOKEN to connect, or keep working in Offline Standalone Core.');
+      setHostPairError('Enter your local AGENDA_OWNER_TOKEN to connect, or keep working in Offline Standalone Core.');
       return;
     }
-    const client = new AgendaHostClient(trimmed);
+    const urlCheck = validateLocalHostBaseUrl(hostBaseUrlDraft);
+    if (!urlCheck.ok) {
+      setHostPairError(urlCheck.reason);
+      return;
+    }
+    setHostPairError('');
+    const client = new AgendaHostClient(trimmed, urlCheck.baseUrl);
     try {
       await hydrateFromHost(client);
       setHostClient(client);
@@ -456,15 +465,17 @@ export function App(): React.JSX.Element {
       setStatusMessage('Connected to local encrypted Go host store [Bearer token verified · ARC-010].');
     } catch (err) {
       setHostClient(null);
-      setStatusMessage(
+      setHostPairError(
         `Could not reach local Go host (${err instanceof Error ? err.message : 'offline'}) — continuing safely in Offline Standalone Core.`,
       );
+      setStatusMessage('Offline Standalone Core active — local Go host unreachable.');
     }
   }
 
   function handleDisconnectHost(): void {
     setHostClient(null);
     setHostTokenDraft('');
+    setHostPairError('');
     closeHostModal();
     setStatusMessage('Switched to Offline Standalone Core (zero network requests).');
   }
@@ -549,7 +560,7 @@ export function App(): React.JSX.Element {
     e.preventDefault();
     const step = checkpointStepInput.trim();
     if (!step) return;
-    const primaryTask = tasks[0];
+    const primaryTask = filteredTasks[0] ?? tasks[0];
     const targetId = primaryTask ? primaryTask.id : '30000000-0000-4000-8000-000000000001';
     const targetTitle = primaryTask ? primaryTask.title : 'Current workspace';
     const cpId = crypto.randomUUID();
@@ -700,7 +711,31 @@ export function App(): React.JSX.Element {
     );
   }
 
-  function handleDisruption(kind: 'make_today_smaller' | 'running_late' | 'something_changed'): void {
+  async function handleDisruption(kind: 'make_today_smaller' | 'running_late' | 'something_changed'): Promise<void> {
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'plan.disrupt',
+          { kind: 'proposal', id: crypto.randomUUID() },
+          { kind: 'absent' },
+          {
+            disruption: kind,
+            horizon_date: '2026-12-25',
+            zone: 'Asia/Seoul',
+            late_minutes: 20,
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setSurface('plans');
+          setStatusMessage(`Reviewable proposal ready from Go host (${kind}) — inspect scope in Plans before accepting.`);
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+
     const protectedTitles = blocks.filter((b) => b.protected || b.pinned).map((b) => b.title);
     const deltas: ReplanProposalRecord['deltas'] = [];
     const unplaced: string[] = [];
@@ -790,8 +825,26 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Reviewable proposal ready (${kind}) — inspect scope in Plans before accepting.`);
   }
 
-  function handleAcceptProposal(): void {
+  async function handleAcceptProposal(): Promise<void> {
     if (!proposal) return;
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'plan.accept',
+          { kind: 'plan', id: crypto.randomUUID() },
+          { kind: 'revision', revision: 0 },
+          { proposal_id: proposal.id },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setProposal(null);
+          setStatusMessage('Accepted schedule delta on Go host [accepted_by_owner · tasks and recovery blocks intact].');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setBlocks((prev) => {
       const next: TimeBlockRecord[] = [];
       for (const b of prev) {
@@ -867,7 +920,7 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Generated ${involvement} response [0 execution authority enlarged].`);
   }
 
-  function handleRunBoundedResearch(e: React.FormEvent): void {
+  async function handleRunBoundedResearch(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     const check = validatePublicResearchUrl(researchUrl);
     if (!check.ok) {
@@ -876,6 +929,33 @@ export function App(): React.JSX.Element {
       return;
     }
     setResearchError('');
+    const { cleaned, neutralizedCount } = neutralizeUntrustedExcerpt(researchExcerpt);
+
+    if (hostClient) {
+      try {
+        const art = await hostClient.runBoundedResearch({
+          topic: researchTopic.trim() || 'Public Source Synthesis',
+          involvement,
+          url: check.url,
+          excerpt: researchExcerpt,
+          available: researchReachable,
+        });
+        setResearchResult({
+          title: art.title,
+          body: art.body,
+          citations: (art.citations ?? []).map((c) => c.uri),
+          unavailable: art.unresolved_questions ?? [],
+          neutralized: researchReachable ? neutralizedCount : 0,
+        });
+        setStatusMessage(
+          'Synthesized bounded public research via Go host G1 broker [SSRF & injection fenced · DAL-008, PROD-014].',
+        );
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+
     if (!researchReachable) {
       setResearchResult({
         title: `Research Brief: ${researchTopic.trim() || 'Untitled Topic'}`,
@@ -887,7 +967,6 @@ export function App(): React.JSX.Element {
       setStatusMessage('Research completed with honest unavailable-source marker (zero fabricated citations · PROD-014).');
       return;
     }
-    const { cleaned, neutralizedCount } = neutralizeUntrustedExcerpt(researchExcerpt);
     setResearchResult({
       title: `Research Brief: ${researchTopic.trim() || 'Public Source Synthesis'}`,
       body: `Verified public excerpt from ${check.url}:\n"${cleaned}"`,
@@ -1287,21 +1366,21 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="ag-btn ag-btn-warm"
-              onClick={() => handleDisruption('make_today_smaller')}
+              onClick={() => void handleDisruption('make_today_smaller')}
             >
               Make today smaller
             </button>
             <button
               type="button"
               className="ag-btn"
-              onClick={() => handleDisruption('running_late')}
+              onClick={() => void handleDisruption('running_late')}
             >
               I&apos;m running late
             </button>
             <button
               type="button"
               className="ag-btn"
-              onClick={() => handleDisruption('something_changed')}
+              onClick={() => void handleDisruption('something_changed')}
             >
               Something changed
             </button>
@@ -1581,7 +1660,7 @@ export function App(): React.JSX.Element {
                   Fetches public HTTPS sources only, neutralizes prompt injections as inert data, and <em>never fabricates unavailable citations</em>.
                 </p>
 
-                <form onSubmit={handleRunBoundedResearch} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 16 }}>
+                <form onSubmit={(e) => void handleRunBoundedResearch(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 16 }}>
                   <label htmlFor="research-topic-input" className="ag-overline">
                     Brief Topic
                   </label>
@@ -1752,7 +1831,11 @@ export function App(): React.JSX.Element {
                     ))}
                   </ul>
                   <div className="ag-controls-row">
-                    <button type="button" className="ag-btn ag-btn-primary" onClick={handleAcceptProposal}>
+                    <button
+                      type="button"
+                      className="ag-btn ag-btn-primary"
+                      onClick={() => void handleAcceptProposal()}
+                    >
                       Accept Proposed Changes
                     </button>
                     <button type="button" className="ag-btn" onClick={() => setProposal(null)}>
@@ -2103,10 +2186,22 @@ export function App(): React.JSX.Element {
                 Pair Local Go Host or Work Offline
               </h2>
               <p className="ag-editorial-sub">
-                Connect to <code>cmd/agenda</code> using your local Bearer owner token to synchronize with the encrypted SQLite store, or <em>work completely offline with zero network calls</em>.
+                Connect to <code>cmd/agenda</code> using your local Bearer owner token (or <code>&lt;db&gt;.owner-token</code> file) to synchronize with the encrypted SQLite store, or <em>work completely offline with zero network calls</em>.
               </p>
 
               <form onSubmit={(e) => void handlePairHostSubmit(e)} style={{ marginTop: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <label htmlFor="host-baseurl-input" className="ag-overline">
+                  Local Host Base URL (Optional · Loopback Only)
+                </label>
+                <input
+                  id="host-baseurl-input"
+                  className="ag-input"
+                  type="text"
+                  value={hostBaseUrlDraft}
+                  onChange={(e) => setHostBaseUrlDraft(e.target.value)}
+                  placeholder="Blank for same-origin, or http://127.0.0.1:8480"
+                />
+
                 <label htmlFor="host-token-input" className="ag-overline">
                   Local Owner Bearer Token (AGENDA_OWNER_TOKEN)
                 </label>
@@ -2117,8 +2212,15 @@ export function App(): React.JSX.Element {
                   type="password"
                   value={hostTokenDraft}
                   onChange={(e) => setHostTokenDraft(e.target.value)}
-                  placeholder="Paste ephemeral or configured AGENDA_OWNER_TOKEN…"
+                  placeholder="Paste token from AGENDA_OWNER_TOKEN or <db>.owner-token…"
                 />
+
+                {hostPairError && (
+                  <p role="alert" style={{ color: 'var(--ag-danger)', margin: 0 }}>
+                    {hostPairError}
+                  </p>
+                )}
+
                 <div className="ag-controls-row">
                   <button type="submit" className="ag-btn ag-btn-primary">
                     Connect &amp; Hydrate Snapshot

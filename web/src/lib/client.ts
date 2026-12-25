@@ -64,6 +64,44 @@ export interface HostCommandReply {
   };
 }
 
+// Restricts optional custom Go host base URLs to same-origin or loopback addresses
+// so AGENDA_OWNER_TOKEN can never be transmitted off-box (ARC-010).
+export function validateLocalHostBaseUrl(
+  rawUrl: string,
+): { ok: true; baseUrl: string } | { ok: false; reason: string } {
+  const trimmed = rawUrl.trim();
+  if (trimmed === '') {
+    return { ok: true, baseUrl: '' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      reason: 'Enter a valid loopback origin (for example http://127.0.0.1:8480) or leave blank for same-origin.',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'Only http:// or https:// loopback host origins are permitted.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'Embedded URL credentials are prohibited.' };
+  }
+  if (typeof window !== 'undefined' && parsed.origin === window.location.origin) {
+    return { ok: true, baseUrl: parsed.origin };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const isLoopbackIPv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(host);
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || isLoopbackIPv4) {
+    return { ok: true, baseUrl: parsed.origin };
+  }
+  return {
+    ok: false,
+    reason: `Refusing non-loopback host "${parsed.hostname}" to keep AGENDA_OWNER_TOKEN strictly local (ARC-010).`,
+  };
+}
+
 export function buildValidatedEnvelope(
   operation: string,
   target: { kind: string; id: string },
