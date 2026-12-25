@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gosuda/dsquid-agent/internal/domain"
+	"github.com/gosuda/dsquid-agent/internal/support"
 )
 
 type fakeClock struct {
@@ -29,13 +30,10 @@ func TestImmediateLocalStopFenceSurvivesStaleRevisionConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start focus: %v", err)
 	}
-	// Advance revision via Extend so revision becomes 1
 	if _, err := mgr.Extend(sess.ID, 0, 300); err != nil {
 		t.Fatalf("extend: %v", err)
 	}
 
-	// Send LocalStop with stale revision 0: aggregate transition MUST conflict,
-	// AND suppression fence MUST already be committed immediately (API-011, API-015, NOT-008).
 	snap, fenced, stopErr := mgr.LocalStop(sess.ID, 0)
 	if !fenced || snap == nil || !snap.SuppressionFenced {
 		t.Fatalf("expected immediate suppression fence despite stale revision, got fenced=%v snap=%+v", fenced, snap)
@@ -44,7 +42,6 @@ func TestImmediateLocalStopFenceSurvivesStaleRevisionConflict(t *testing.T) {
 		t.Fatalf("expected revision_conflict on stale aggregate stop, got %v", stopErr)
 	}
 
-	// Advance clock past 600s cue: cue MUST NOT fire because fence is active!
 	clk.monoNs += int64(650 * time.Second)
 	due, _, err := mgr.EvaluateDueCues(sess.ID, 300)
 	if err != nil {
@@ -54,7 +51,6 @@ func TestImmediateLocalStopFenceSurvivesStaleRevisionConflict(t *testing.T) {
 		t.Fatalf("expected 0 cues admitted after local stop fence, got %+v", due)
 	}
 
-	// Reconcile stop with fresh current revision 1
 	stopped, _, err := mgr.LocalStop(sess.ID, 1)
 	if err != nil || stopped.State != StateStopped {
 		t.Fatalf("expected reconciled stop, got err=%v state=%v", err, stopped)
@@ -73,8 +69,6 @@ func TestMonotonicClockWallJumpSleepCoalescingAndRebootInterruption(t *testing.T
 		t.Fatalf("start: %v", err)
 	}
 
-	// Jump wall clock backward by 2 hours while monotonic advances 1850s across 3 boundaries:
-	// MUST coalesce to at most ONE still-relevant cue (1800s), expiring 600s and 1200s (MND-005, MND-008).
 	clk.wall = clk.wall.Add(-2 * time.Hour)
 	clk.monoNs = int64(1850 * time.Second)
 	due, afterWake, err := mgr.EvaluateDueCues(sess.ID, 120)
@@ -88,10 +82,48 @@ func TestMonotonicClockWallJumpSleepCoalescingAndRebootInterruption(t *testing.T
 		t.Fatalf("expected earlier missed cues expired, got %+v", afterWake.Cues)
 	}
 
-	// Simulate reboot (new boot ID): session MUST become Interrupted, not count gap (MND-005, MND-A04).
 	clk.boot = "boot-2"
 	due2, afterReboot, err := mgr.EvaluateDueCues(sess.ID, 120)
 	if err != nil || len(due2) != 0 || afterReboot.State != StateInterrupted {
 		t.Fatalf("expected Interrupted after reboot, got state=%v due=%v err=%v", afterReboot.State, due2, err)
+	}
+}
+
+func TestPauseAndGroundKeepsFocusPausedOnSupportFailureAndRemoteHistorySync(t *testing.T) {
+	clk := &fakeClock{
+		wall:   time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC),
+		monoNs: 0,
+		boot:   "boot-1",
+	}
+	mgr := NewManager("dev-linux", clk)
+	cat := support.NewDefaultCatalog()
+	cat.SetExclusion(support.ModalityTouch, true)
+
+	sess, err := mgr.Start("00000000-0000-4000-8000-000000000310", 1500, []int{1500}, 2*time.Hour, "")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// MND-014 / MND-A06: PauseAndGround with excluded pack MUST keep focus paused and surface playback error
+	paused, pb, pgErr := mgr.PauseAndGround(sess.ID, 0, cat, "sup-1", "pack.hand-warmth.v1")
+	if domain.CodeOf(pgErr) != domain.ErrStateConflict || pb != nil {
+		t.Fatalf("expected excluded pack failure, got pb=%+v err=%v", pb, pgErr)
+	}
+	if paused == nil || paused.State != StatePaused || mgr.Active().State != StatePaused {
+		t.Fatalf("expected focus to remain paused when support pack cannot start, got %+v", paused)
+	}
+
+	// NOT-014 / NOT-A10: Uploading stopped Focus receipt from Android updates history only without starting local timer
+	_, _, _ = mgr.LocalStop(sess.ID, 1)
+	if err := mgr.RecordRemoteHistory(Session{
+		ID:            "00000000-0000-4000-8000-000000000311",
+		OwnerDeviceID: "android-companion",
+		State:         StateStopped,
+		Cues:          []Cue{{ID: "c-1", OffsetSeconds: 600, Status: CuePending}},
+	}); err != nil {
+		t.Fatalf("record remote history: %v", err)
+	}
+	if mgr.Active() != nil {
+		t.Fatalf("expected no active local timer after remote history upload, got %+v", mgr.Active())
 	}
 }

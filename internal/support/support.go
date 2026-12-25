@@ -5,6 +5,7 @@
 package support
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/gosuda/dsquid-agent/internal/domain"
@@ -24,6 +25,12 @@ const (
 	ModalityVisualText  Modality = "visual_text"
 )
 
+var forbiddenUnprovableClaims = []string{
+	"you are safe now",
+	"resets your nervous system",
+	"reset your nervous system",
+}
+
 // Pack is an inert, reviewed, redistributable support item—never model-improvised therapy (MND-015).
 type Pack struct {
 	ID              string     `json:"id"`
@@ -37,6 +44,25 @@ type Pack struct {
 	DurationSeconds int        `json:"duration_seconds,omitempty"`
 	Modalities      []Modality `json:"modalities"`
 	Steps           []string   `json:"steps"`
+}
+
+// Validate checks MND-015 and MND-017 provenance, rights, and copy safety invariants.
+func (p Pack) Validate() error {
+	if !p.Reviewed || strings.TrimSpace(p.Reviewer) == "" || strings.TrimSpace(p.RightsRecord) == "" {
+		return domain.NewError(domain.ErrAuthorityDenied, "support pack requires explicit reviewer and documented redistribution rights (MND-015)")
+	}
+	if len(p.Steps) == 0 {
+		return domain.NewFieldError(domain.ErrInvalidInput, "steps", "support pack requires at least one finite step")
+	}
+	for _, step := range p.Steps {
+		lower := strings.ToLower(step)
+		for _, banned := range forbiddenUnprovableClaims {
+			if strings.Contains(lower, banned) {
+				return domain.NewFieldError(domain.ErrInvalidInput, "steps", "support pack asserts unprovable environmental or clinical claim forbidden by MND-015/MND-017")
+			}
+		}
+	}
+	return nil
 }
 
 // ActivePlayback tracks an optional user-initiated support session with direct Stop/Skip/Return (MND-017).
@@ -124,6 +150,22 @@ func NewDefaultCatalog() *Catalog {
 	return c
 }
 
+// RegisterPack validates and installs an inert reviewed content pack without granting
+// executable authority (PLG-001, MND-015, MND-017).
+func (c *Catalog) RegisterPack(p Pack) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, dup := c.packs[p.ID]; dup {
+		return domain.NewError(domain.ErrAlreadyExists, "duplicate support pack ID refused (PLG-002)")
+	}
+	c.packs[p.ID] = p
+	c.order = append(c.order, p.ID)
+	return nil
+}
+
 // AvailablePacks returns reviewed packs filtered by current local modality exclusions (MND-016).
 func (c *Catalog) AvailablePacks() []Pack {
 	c.mu.Lock()
@@ -132,7 +174,7 @@ func (c *Catalog) AvailablePacks() []Pack {
 	out := make([]Pack, 0, len(c.order))
 	for _, id := range c.order {
 		p := c.packs[id]
-		if !p.Reviewed || p.RightsRecord == "" {
+		if p.Validate() != nil {
 			continue
 		}
 		if c.isExcludedLocked(p) {
@@ -182,8 +224,11 @@ func (c *Catalog) Start(sessionID, packID string) (*ActivePlayback, error) {
 	defer c.mu.Unlock()
 
 	p, ok := c.packs[packID]
-	if !ok || !p.Reviewed || p.RightsRecord == "" {
-		return nil, domain.NewError(domain.ErrAuthorityDenied, "unreviewed or unlicensed support pack cannot be activated")
+	if !ok {
+		return nil, domain.NewError(domain.ErrAuthorityDenied, "unreviewed or unknown support pack cannot be activated")
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
 	}
 	if c.isExcludedLocked(p) {
 		return nil, domain.NewError(domain.ErrStateConflict, "support pack uses a currently excluded sensory modality")

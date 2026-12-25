@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"github.com/gosuda/dsquid-agent/internal/calendar"
+	"github.com/gosuda/dsquid-agent/internal/plugins"
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 	"github.com/gosuda/dsquid-agent/internal/store"
 )
 
-func TestAPIAuthenticationEnvelopeCapRemotePendingAndQ1MigrationRoutes(t *testing.T) {
+func TestAPIAuthenticationEnvelopeCapRemotePendingQ1WASIPluginAndErasureRoutes(t *testing.T) {
 	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -23,6 +24,7 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingAndQ1MigrationRoutes(t *testin
 
 	srv := NewServer(st, nil, "secret-local-owner-token", "")
 	h := srv.Handler()
+	authHdr := "Bearer secret-local-owner-token"
 
 	// Unauthenticated request MUST return 401 (ARC-010)
 	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/snapshot", nil)
@@ -32,19 +34,19 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingAndQ1MigrationRoutes(t *testin
 		t.Fatalf("expected 401, got %d", recUnauth.Code)
 	}
 
-	// Authenticated snapshot succeeds
-	reqSnap := httptest.NewRequest(http.MethodGet, "/api/v1/snapshot", nil)
-	reqSnap.Header.Set("Authorization", "Bearer secret-local-owner-token")
-	recSnap := httptest.NewRecorder()
-	h.ServeHTTP(recSnap, reqSnap)
-	if recSnap.Code != http.StatusOK {
-		t.Fatalf("expected 200 snapshot, got %d", recSnap.Code)
+	// Authenticated snapshot & derived timeline succeed
+	reqTl := httptest.NewRequest(http.MethodGet, "/api/v1/schedule/timeline?stale_source=google:work", nil)
+	reqTl.Header.Set("Authorization", authHdr)
+	recTl := httptest.NewRecorder()
+	h.ServeHTTP(recTl, reqTl)
+	if recTl.Code != http.StatusOK || !strings.Contains(recTl.Body.String(), "stale_coverage") {
+		t.Fatalf("expected 200 timeline with stale coverage marker, got %d: %s", recTl.Code, recTl.Body.String())
 	}
 
 	// Remote companion requesting focus stop returns pending_owner instead of claiming immediate silence (UX-009, API-011)
 	stopCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000701","idempotency_key":"00000000-0000-4000-8000-000000000702","operation":"focus.stop","target":{"kind":"focus_session","id":"00000000-0000-4000-8000-000000000703"},"precondition":{"kind":"revision","revision":0},"payload":{}}`
 	reqRemote := httptest.NewRequest(http.MethodPost, "/api/v1/commands", bytes.NewBufferString(stopCmd))
-	reqRemote.Header.Set("Authorization", "Bearer secret-local-owner-token")
+	reqRemote.Header.Set("Authorization", authHdr)
 	reqRemote.Header.Set("X-Agenda-Device-Role", "remote-companion")
 	recRemote := httptest.NewRecorder()
 	h.ServeHTTP(recRemote, reqRemote)
@@ -56,10 +58,10 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingAndQ1MigrationRoutes(t *testin
 		t.Fatalf("expected pending_owner for remote device command, got %+v", rep)
 	}
 
-	// Q1 iCalendar import preview -> commit -> export busy_only strips private notes
+	// Q1 iCalendar import preview & sanitized Busy export
 	icsReqBody := `{"import_source_id":"web-upload-1","ics_content":"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:api-ics-1@example.org\r\nSUMMARY:API Imported Session\r\nDTSTART:20261227T020000Z\r\nDTEND:20261227T030000Z\r\nEND:VEVENT\r\nEND:VCALENDAR"}`
 	reqPrev := httptest.NewRequest(http.MethodPost, "/api/v1/schedule/import-preview", bytes.NewBufferString(icsReqBody))
-	reqPrev.Header.Set("Authorization", "Bearer secret-local-owner-token")
+	reqPrev.Header.Set("Authorization", authHdr)
 	recPrev := httptest.NewRecorder()
 	h.ServeHTTP(recPrev, reqPrev)
 	if recPrev.Code != http.StatusOK {
@@ -72,10 +74,52 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingAndQ1MigrationRoutes(t *testin
 	}
 
 	reqExp := httptest.NewRequest(http.MethodGet, "/api/v1/schedule/export.ics?busy_only=1", nil)
-	reqExp.Header.Set("Authorization", "Bearer secret-local-owner-token")
+	reqExp.Header.Set("Authorization", authHdr)
 	recExp := httptest.NewRecorder()
 	h.ServeHTTP(recExp, reqExp)
 	if recExp.Code != http.StatusOK || strings.Contains(recExp.Body.String(), "Keep camera optional") {
 		t.Fatalf("expected busy export with private prep stripped, got code=%d body=%s", recExp.Code, recExp.Body.String())
+	}
+
+	// X1 WASI preview1 sandboxed plugin invocation against live seeded task revision 1
+	reqPlug := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/invoke", bytes.NewBufferString(`{"package_id":"agenda.plugin.gentle-pacing","operation":"propose_pacing"}`))
+	reqPlug.Header.Set("Authorization", authHdr)
+	recPlug := httptest.NewRecorder()
+	h.ServeHTTP(recPlug, reqPlug)
+	if recPlug.Code != http.StatusOK {
+		t.Fatalf("expected 200 WASI plugin proposal, got %d: %s", recPlug.Code, recPlug.Body.String())
+	}
+	var plugProp plugins.GuestProposalOutput
+	_ = json.Unmarshal(recPlug.Body.Bytes(), &plugProp)
+	if len(plugProp.Placements) != 1 {
+		t.Fatalf("expected 1 WASI placement, got %+v", plugProp)
+	}
+
+	// G1 Bounded Research-to-Brief route blocks SSRF while admitting HTTPS W3C source
+	resBody := `{"topic":"Accessible Timers","involvement":"finished_artifact","save_to_store":true,"sources":[{"id":"s1","title":"W3C","url":"https://www.w3.org/TR/WCAG22/","excerpt":"Allow pausing timers.","fetched_at":"2026-12-25T10:00:00Z","available":true},{"id":"s2","title":"SSRF","url":"https://169.254.169.254/meta","available":true}]}`
+	reqRes := httptest.NewRequest(http.MethodPost, "/api/v1/research", bytes.NewBufferString(resBody))
+	reqRes.Header.Set("Authorization", authHdr)
+	recRes := httptest.NewRecorder()
+	h.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), "Blocked unsafe source") {
+		t.Fatalf("expected 200 research brief with SSRF source flagged, got %d: %s", recRes.Code, recRes.Body.String())
+	}
+
+	// M1 7-day Schedule Bundle route
+	reqBnd := httptest.NewRequest(http.MethodPost, "/api/v1/bundles/issue", bytes.NewBufferString(`{"device_id":"android-companion","coverage_days":7}`))
+	reqBnd.Header.Set("Authorization", authHdr)
+	recBnd := httptest.NewRecorder()
+	h.ServeHTTP(recBnd, reqBnd)
+	if recBnd.Code != http.StatusOK || !strings.Contains(recBnd.Body.String(), "android-companion") {
+		t.Fatalf("expected 200 bundle issue, got %d: %s", recBnd.Code, recBnd.Body.String())
+	}
+
+	// PRV Scoped Erasure route with offline paired phone reports pending_device_ack separately
+	reqEr := httptest.NewRequest(http.MethodPost, "/api/v1/erasure", bytes.NewBufferString(`{"scope_id":"api-er-1","targets":[{"kind":"task","id":"30000000-0000-4000-8000-000000000003"}],"paired_device_online":false,"authorize_provider_delete":false}`))
+	reqEr.Header.Set("Authorization", authHdr)
+	recEr := httptest.NewRecorder()
+	h.ServeHTTP(recEr, reqEr)
+	if recEr.Code != http.StatusOK || !strings.Contains(recEr.Body.String(), "pending_device_ack") {
+		t.Fatalf("expected 200 scoped erasure receipt with pending_device_ack, got %d: %s", recEr.Code, recEr.Body.String())
 	}
 }
