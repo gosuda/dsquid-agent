@@ -36,6 +36,18 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     expect(screen.getByText(/Protected recovery break kept untouched/i)).toBeInTheDocument();
   });
 
+  it('previews side-effect-free iCalendar imports and strips private prep notes from sanitized Busy exports (CAL-017, UX-011)', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Library' }));
+    fireEvent.click(screen.getByRole('button', { name: /Preview \.ics Import/i }));
+    expect(screen.getByText(/Inherited VALARM suppressed/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Preview Sanitized Busy Export/i }));
+    const exportBox = screen.getByLabelText('Sanitized export preview');
+    expect(exportBox.textContent).toContain('SUMMARY:Busy');
+    expect(exportBox.textContent).not.toContain('Camera optional');
+  });
+
   it('rejects caller-asserted authority in Valibot wire envelopes (API-002)', () => {
     const forged = {
       schema_version: '1',

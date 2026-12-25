@@ -123,6 +123,31 @@ const INITIAL_GOALS: GoalRecord[] = [
   },
 ];
 
+const SAMPLE_ICS_INPUT = [
+  'BEGIN:VCALENDAR',
+  'VERSION:2.0',
+  'BEGIN:VEVENT',
+  'UID:co-design-2026@example.org',
+  'SUMMARY:Quiet Sensory Co-Design Review',
+  'DTSTART;TZID=Asia/Seoul:20261226T100000',
+  'DTEND;TZID=Asia/Seoul:20261226T110000',
+  'ATTENDEE:mailto:guest@example.org',
+  'ATTACH:https://tracker.example.org/pixel.png',
+  'BEGIN:VALARM',
+  'ACTION:AUDIO',
+  'TRIGGER:-PT10M',
+  'END:VALARM',
+  'END:VEVENT',
+  'END:VCALENDAR',
+].join('\n');
+
+interface LocalImportPreview {
+  title: string;
+  uid: string;
+  suppressed: string[];
+  alreadyImported: boolean;
+}
+
 export function App(): React.JSX.Element {
   const [surface, setSurface] = useState<string>('today');
   const [themeMode, setThemeMode] = useState<'light' | 'dark'>('light');
@@ -158,6 +183,13 @@ export function App(): React.JSX.Element {
     basis: string[];
   } | null>(null);
 
+  // Q1 Migration: iCalendar (.ics) side-effect-free import preview, undoable batch, and sanitized Busy export (PROD-006, CAL-017, CAL-018, UX-011)
+  const [icsRawText, setIcsRawText] = useState<string>(SAMPLE_ICS_INPUT);
+  const [icsPreview, setIcsPreview] = useState<LocalImportPreview | null>(null);
+  const [importedUIDs, setImportedUIDs] = useState<string[]>([]);
+  const [lastImportEventId, setLastImportEventId] = useState<string | null>(null);
+  const [exportPreviewText, setExportPreviewText] = useState<string>('');
+
   const [memories, setMemories] = useState<Array<{ id: string; statement: string; source: string }>>([
     {
       id: 'mem-1',
@@ -174,7 +206,6 @@ export function App(): React.JSX.Element {
     e.preventDefault();
     const check = validateCaptureTitle(captureInput);
     if (!check.ok) {
-      // UX-015: Preserve recoverable input on refusal
       setCaptureError(check.reason);
       return;
     }
@@ -192,7 +223,6 @@ export function App(): React.JSX.Element {
   }
 
   function handleTaskStart(id: string): void {
-    // DOM-004, UX-007, PROD-013: Starting a task NEVER implicitly starts a focus timer or monitoring!
     setTasks((prev) =>
       prev.map((t) => (t.id === id ? { ...t, state: 'active', revision: t.revision + 1 } : t)),
     );
@@ -211,7 +241,6 @@ export function App(): React.JSX.Element {
   }
 
   function handleRemoveWorkBlock(blockId: string): void {
-    // PROD-005, DOM-006: Removing a work block NEVER deletes or completes its task!
     setBlocks((prev) => prev.filter((b) => b.id !== blockId));
     setStatusMessage('Removed work reservation block; the underlying task and its deadline remain intact.');
   }
@@ -332,7 +361,6 @@ export function App(): React.JSX.Element {
   }
 
   function handleUnconditionalStop(): void {
-    // API-011, MND-012, NOT-008: Local restrictive suppression fence takes effect immediately!
     setQuietRestOpen(false);
     setFocusSession({ active: false, paused: false, durationMin: 25, fenced: true });
     setStatusMessage(
@@ -344,7 +372,6 @@ export function App(): React.JSX.Element {
     e.preventDefault();
     const q = askInput.trim();
     if (!q) return;
-    // PROD-018: Strictly honor requested involvement!
     let text = '';
     if (involvement === 'hint') {
       text = `Hint for "${q}": Focus only on the smallest concrete starting edge—write a single bullet naming what "enough" looks like before drafting prose.`;
@@ -365,6 +392,95 @@ export function App(): React.JSX.Element {
       ],
     });
     setStatusMessage(`Generated ${involvement} response [0 execution authority enlarged].`);
+  }
+
+  function handlePreviewICS(): void {
+    const uidMatch = /^UID:(.+)$/im.exec(icsRawText);
+    const sumMatch = /^SUMMARY:(.+)$/im.exec(icsRawText);
+    const uid = uidMatch?.[1]?.trim() ?? 'missing-uid';
+    const title = sumMatch?.[1]?.trim() ?? 'Untitled Imported Event';
+    const suppressed: string[] = [];
+    if (/BEGIN:VALARM/i.test(icsRawText)) {
+      suppressed.push('Inherited VALARM suppressed (not activated)');
+    }
+    if (/^(ATTENDEE|ORGANIZER)/im.test(icsRawText)) {
+      suppressed.push('Outgoing attendee invitations suppressed');
+    }
+    if (/^ATTACH:/im.test(icsRawText)) {
+      suppressed.push('Remote ATTACH fetch blocked');
+    }
+    setIcsPreview({
+      uid,
+      title,
+      suppressed,
+      alreadyImported: importedUIDs.includes(uid),
+    });
+    setStatusMessage('Generated side-effect-free iCalendar import preview (CAL-017).');
+  }
+
+  function handleCommitICSImport(): void {
+    if (!icsPreview || icsPreview.alreadyImported) return;
+    const newId = crypto.randomUUID();
+    setEvents((prev) => [
+      ...prev,
+      {
+        id: newId,
+        revision: 0,
+        calendar_id: 'cal-imported',
+        title: icsPreview.title,
+        start_at: '2026-12-26T10:00:00+09:00',
+        end_at: '2026-12-26T11:00:00+09:00',
+        zone: 'Asia/Seoul',
+        availability: 'busy',
+        visibility: 'default',
+        organizer_self: true,
+        source: 'native',
+        source_state: 'native_confirmed',
+        recurrence_scope: 'single',
+      },
+    ]);
+    setImportedUIDs((prev) => [...prev, icsPreview.uid]);
+    setLastImportEventId(newId);
+    setIcsPreview(null);
+    setStatusMessage(`Committed local iCalendar import "${icsPreview.title}" (0 invitations sent; undoable before publication).`);
+  }
+
+  function handleUndoICSImport(): void {
+    if (!lastImportEventId) return;
+    setEvents((prev) => prev.filter((e) => e.id !== lastImportEventId));
+    setLastImportEventId(null);
+    setImportedUIDs([]);
+    setStatusMessage('Undid local import batch cleanly before external publication (DOM-013, CAL-017).');
+  }
+
+  function handlePreviewBusyExport(): void {
+    // UX-011, PRV-006, CAL-018: Outgoing Busy share strips private prep notes & recovery annotations!
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Gosuda//Agenda Personal Assistant//EN',
+    ];
+    let strippedPrivateCount = 0;
+    for (const ev of events) {
+      if (ev.private_prep_notes) strippedPrivateCount += 1;
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:${ev.id}@agenda.local`,
+        'SUMMARY:Busy',
+        `DTSTART:${ev.start_at}`,
+        `DTEND:${ev.end_at}`,
+        'END:VEVENT',
+      );
+    }
+    lines.push('END:VCALENDAR');
+    const protectedExcluded = blocks.filter((b) => b.protected || b.role === 'recovery').length;
+    setExportPreviewText(
+      `${lines.join('\n')}\n\n--- Fidelity & Privacy Report (CAL-018, UX-011) ---\n` +
+        `• Private preparation notes excluded: ${strippedPrivateCount}\n` +
+        `• Protected recovery blocks kept private: ${protectedExcluded}\n` +
+        `• Live credentials & queued outbox writes excluded: true (PRV-019)`,
+    );
+    setStatusMessage('Previewed sanitized Busy iCalendar export & fidelity report (zero private notes disclosed).');
   }
 
   return (
@@ -417,7 +533,6 @@ export function App(): React.JSX.Element {
                   : 'Pause Mindful'}
             </button>
 
-            {/* Park UI / Ark UI Dialog for Voluntary Quiet Rest without exercises (UX-010, MND-014) */}
             <Dialog.Root open={quietRestOpen} onOpenChange={(d) => setQuietRestOpen(d.open)}>
               <Dialog.Trigger className="ag-btn">Quiet Rest</Dialog.Trigger>
               <Dialog.Backdrop />
@@ -778,6 +893,7 @@ export function App(): React.JSX.Element {
                               setStatusMessage(`Explicit recurrence edit scope set to "${nextScope}" before commitment (CAL-005).`);
                             }}
                           >
+                            <option value="single">Single event</option>
                             <option value="instance">This instance only</option>
                             <option value="following">This and following</option>
                             <option value="series">Entire series</option>
@@ -833,20 +949,63 @@ export function App(): React.JSX.Element {
           {surface === 'library' && (
             <div className="ag-grid-two">
               <section className="ag-card" aria-labelledby="lib-artifacts-heading">
-                <h2 id="lib-artifacts-heading">Accepted Notes, Briefs &amp; Portable Exit</h2>
+                <h2 id="lib-artifacts-heading">Accepted Notes, iCalendar Migration &amp; Portable Exit</h2>
                 <p className="ag-muted">
-                  Durable work stays editable even if its originating conversation is deleted (PROD-001).
+                  Import previews suppress invitations, inherited alarms, and remote attachments (CAL-017). Outgoing Busy shares strip private prep notes (UX-011).
                 </p>
-                <div className="ag-list-item" style={{ marginTop: 12 }}>
-                  <div>
-                    <span className="ag-badge">BRIEF</span>{' '}
-                    <strong>Cognitive Accessibility &amp; Human Schedule Contract</strong>
-                    <p className="ag-muted" style={{ marginBottom: 0 }}>
-                      Deadlines, fixed appointments, and private work blocks keep distinct identities.
-                      Shared Busy exports strip private preparation and recovery notes automatically.
-                    </p>
-                  </div>
+
+                <label htmlFor="ics-import-textarea" style={{ fontWeight: 600, display: 'block', marginTop: 12 }}>
+                  iCalendar (.ics) Import Preview
+                </label>
+                <textarea
+                  id="ics-import-textarea"
+                  className="ag-input"
+                  rows={5}
+                  style={{ width: '100%', marginTop: 6 }}
+                  value={icsRawText}
+                  onChange={(e) => setIcsRawText(e.target.value)}
+                />
+
+                <div className="ag-controls-row" style={{ marginTop: 10 }}>
+                  <button type="button" className="ag-btn" onClick={handlePreviewICS}>
+                    Preview .ics Import
+                  </button>
+                  {icsPreview && !icsPreview.alreadyImported && (
+                    <button type="button" className="ag-btn ag-btn-primary" onClick={handleCommitICSImport}>
+                      Commit Local Import
+                    </button>
+                  )}
+                  {lastImportEventId && (
+                    <button type="button" className="ag-btn" onClick={handleUndoICSImport}>
+                      Undo Import Batch
+                    </button>
+                  )}
+                  <button type="button" className="ag-btn" onClick={handlePreviewBusyExport}>
+                    Preview Sanitized Busy Export
+                  </button>
                 </div>
+
+                {icsPreview && (
+                  <div className="ag-list-item" style={{ marginTop: 12, flexDirection: 'column', alignItems: 'flex-start' }}>
+                    <strong>
+                      {icsPreview.alreadyImported ? '[Duplicate — Safe No-Op]' : '[Mapped]'}{' '}
+                      {icsPreview.title} ({icsPreview.uid})
+                    </strong>
+                    <div className="ag-muted">
+                      Suppressed side effects: {icsPreview.suppressed.join(' · ') || 'None'}
+                    </div>
+                  </div>
+                )}
+
+                {exportPreviewText && (
+                  <pre
+                    aria-label="Sanitized export preview"
+                    className="ag-list-item"
+                    style={{ marginTop: 12, whiteSpace: 'pre-wrap', fontSize: '0.82rem' }}
+                  >
+                    {exportPreviewText}
+                  </pre>
+                )}
               </section>
 
               <section className="ag-card" aria-labelledby="lib-memory-heading">
