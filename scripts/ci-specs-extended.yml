@@ -1,0 +1,65 @@
+name: specs
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  spec-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.13
+        run: uv python install 3.13
+      - name: Sync check environment
+        run: uv sync --frozen
+      - name: Check specification contracts
+        run: uv run python scripts/check_specs.py
+      - name: Lint specification check scripts
+        run: uv run ruff check .
+      - name: Check Python formatting
+        run: uv run ruff format --check .
+      - name: Type-check specification scripts
+        run: uv run pyright
+
+  go-core-tui-gui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+      - name: Install headless Linux display headers for Gio desktop GUI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libx11-dev \
+            libx11-xcb-dev libxkbcommon-x11-dev libgles2-mesa-dev \
+            libegl1-mesa-dev libvulkan-dev libxcursor-dev
+      - name: Run Go core, encrypted store, Q1 migration, TUI, and Gio GUI tests
+        run: |
+          go mod download
+          go test -race ./...
+          go build ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
+
+  web-client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install, test, and build Web client
+        run: |
+          npm install
+          npm test
+          npm run build

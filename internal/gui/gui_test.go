@@ -2,6 +2,7 @@ package gui
 
 import (
 	"image"
+	"strings"
 	"testing"
 
 	"gioui.org/io/input"
@@ -20,6 +21,11 @@ func TestGioHeadlessFrameLayoutAcrossAllFourSurfaces(t *testing.T) {
 	st.SeedSyntheticDemo()
 
 	ui := NewUI(st, nil, theme.ModeLight)
+	ui.runBusyExportPreview()
+	if !strings.Contains(ui.exportSummary, "Live secrets included: false") {
+		t.Fatalf("expected sanitized busy export summary, got %q", ui.exportSummary)
+	}
+
 	var ops op.Ops
 	var router input.Router
 

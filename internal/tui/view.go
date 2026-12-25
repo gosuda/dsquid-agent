@@ -112,7 +112,7 @@ func (m Model) RenderString() string {
 	// 5. Fixed Bottom Dock: Status + Accessible Keyboard Controls
 	statusLine := cardStyle.Render(
 		accentBadge.Render("STATUS · ") + m.statusBanner + "\n" +
-			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [m] Make Today Smaller  [l] Running Late  [f] Mindful  [r] Quiet Rest  [u] Quiet  [!] Stop  [q] Quit"),
+			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [m] Smaller Day  [l] Late  [f] Mindful  [r] Rest  [p] .ics Import/Undo  [e] Busy Export  [!] Stop  [q] Quit"),
 	)
 
 	sections := []string{topRow, metaRow}
@@ -298,10 +298,21 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 	if len(memLines) == 0 {
 		memLines = append(memLines, muted.Render("  No remembered facts stored."))
 	}
+
+	migrationHint := "  Press [p] to run side-effect-free .ics import rehearsal (VALARM/ATTENDEE/ATTACH suppressed), or [e] to preview sanitized Busy .ics & portable archive."
+	if m.lastImportBatchID != "" {
+		migrationHint = "  Active local import batch ready (0 invitations sent) — press [p] to undo batch before external publication."
+	}
+	if m.exportPreview != "" {
+		migrationHint += "\n  " + m.exportPreview
+	}
+
 	return card.Render(
 		accent.Render("LIBRARY · DURABLE ARTIFACTS & WHAT AGENDA REMEMBERS") + "\n" +
 			muted.Render("Accepted briefs and drafts survive even if their originating conversation is deleted (PROD-001).") + "\n\n" +
 			strings.Join(artLines, "\n") + "\n\n" +
+			accent.Render("ICALENDAR MIGRATION & PORTABLE EXIT (CAL-017, CAL-018, UX-011, PRV-019)") + "\n" +
+			migrationHint + "\n\n" +
 			accent.Render("WHAT AGENDA REMEMBERS (explicitly accepted facts only · zero inferred diagnoses)") + "\n" +
 			strings.Join(memLines, "\n"),
 	)

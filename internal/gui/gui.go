@@ -31,6 +31,8 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/theme"
 )
 
+const guiSampleRehearsalICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:gui-rehearsal-1@agenda.local\r\nSUMMARY:Quiet Desktop Co-Design Session\r\nDTSTART;TZID=Asia/Seoul:20261226T100000\r\nDTEND;TZID=Asia/Seoul:20261226T110000\r\nATTENDEE:mailto:guest@example.org\r\nATTACH:https://tracker.example.org/pixel.png\r\nBEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
 // UI holds immediate-mode Gio widget state backed by Agenda's authoritative Store.
 type UI struct {
 	store      *store.Store
@@ -58,6 +60,9 @@ type UI struct {
 	acceptPropBtn  widget.Clickable
 	captureSaveBtn widget.Clickable
 	askSubmitBtn   widget.Clickable
+	icsImportBtn   widget.Clickable
+	icsUndoBtn     widget.Clickable
+	busyExportBtn  widget.Clickable
 
 	captureEditor widget.Editor
 	askEditor     widget.Editor
@@ -65,8 +70,10 @@ type UI struct {
 	taskToggleBtn []widget.Clickable
 	memForgetBtn  []widget.Clickable
 
-	lastReply  *dalgona.TurnResponse
-	statusText string
+	lastReply     *dalgona.TurnResponse
+	lastBatchID   string
+	exportSummary string
+	statusText    string
 }
 
 var (
@@ -249,6 +256,26 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 	if ui.askSubmitBtn.Clicked(gtx) {
 		ui.submitAsk()
 	}
+	if ui.icsImportBtn.Clicked(gtx) {
+		srcID := "gui-rehearsal-" + uuid.NewString()[:8]
+		if prev, err := ui.store.PreviewICSImport(srcID, []byte(guiSampleRehearsalICS)); err == nil {
+			if batch, cErr := ui.store.CommitICSImport(ui.auth, prev.PreviewID, prev.SourceDigest); cErr == nil {
+				ui.lastBatchID = batch.BatchID
+				ui.refresh()
+				ui.statusText = fmt.Sprintf("Committed local .ics import (%d mapped · VALARM/ATTENDEE/ATTACH suppressed).", prev.MappedCount)
+			}
+		}
+	}
+	if ui.icsUndoBtn.Clicked(gtx) && ui.lastBatchID != "" {
+		if err := ui.store.UndoICSImportBatch(ui.lastBatchID); err == nil {
+			ui.lastBatchID = ""
+			ui.refresh()
+			ui.statusText = "Undid local .ics import batch cleanly before external publication."
+		}
+	}
+	if ui.busyExportBtn.Clicked(gtx) {
+		ui.runBusyExportPreview()
+	}
 	for i := 0; i < len(ui.snap.Tasks) && i < len(ui.taskToggleBtn); i++ {
 		if ui.taskToggleBtn[i].Clicked(gtx) {
 			tk := ui.snap.Tasks[i]
@@ -272,6 +299,21 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 			ui.refresh()
 			ui.statusText = "Forgot remembered fact and tombstoned ciphertext immediately."
 		}
+	}
+}
+
+func (ui *UI) runBusyExportPreview() {
+	if arch, err := ui.store.BuildPortableArchive(true); err == nil {
+		rep := arch.ICSExport.FidelityReport
+		ui.exportSummary = fmt.Sprintf(
+			"Archive %s · Busy events: %d · Private prep stripped: %d · Protected recovery private: %d · Live secrets included: %v",
+			arch.ArchiveFormatVersion,
+			rep.ExportedEvents,
+			rep.ExcludedPrivatePrepCount,
+			rep.ExcludedRecoveryBlockCount,
+			arch.LiveSecretsIncluded,
+		)
+		ui.statusText = "Built sanitized Busy .ics & portable departure archive preview (zero private notes disclosed)."
 	}
 }
 
@@ -528,11 +570,32 @@ func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 	return ui.surfaceCard(gtx, theme.MustNRGBA(ui.pal.Surface), func(gtx layout.Context) layout.Dimensions {
 		children := []layout.FlexChild{
-			layout.Rigid(ui.sectionTitle("Library · Durable Briefs & What Agenda Remembers")),
+			layout.Rigid(ui.sectionTitle("Library · Durable Briefs, iCalendar Migration & What Agenda Remembers")),
 		}
 		for _, a := range ui.snap.Artifacts {
 			children = append(children, layout.Rigid(ui.bodyLine(
 				fmt.Sprintf("■ [%s] %s — %s", a.Kind, a.Title, a.Body), ui.pal.Ink)))
+		}
+		children = append(children,
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(ui.sectionTitle("iCalendar (.ics) Migration & Portable Exit (CAL-017, CAL-018, UX-011, PRV-019)")),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				row := []layout.FlexChild{
+					layout.Rigid(ui.touchButton(&ui.icsImportBtn, "Import .ics Rehearsal", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.busyExportBtn, "Preview Sanitized Busy Export", theme.MustNRGBA(ui.pal.Accent), theme.MustNRGBA(ui.pal.Surface))),
+				}
+				if ui.lastBatchID != "" {
+					row = append(row,
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(ui.touchButton(&ui.icsUndoBtn, "Undo Import Batch", theme.MustNRGBA(ui.pal.AccentSoft), theme.MustNRGBA(ui.pal.Ink))),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, row...)
+			}),
+		)
+		if ui.exportSummary != "" {
+			children = append(children, layout.Rigid(ui.bodyLine(ui.exportSummary, ui.pal.SecondaryInk)))
 		}
 		children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
 		for i, mem := range ui.snap.Memories {

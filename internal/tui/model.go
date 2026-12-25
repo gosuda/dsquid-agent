@@ -12,7 +12,6 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/google/uuid"
 	"github.com/gosuda/dsquid-agent/internal/domain"
 	"github.com/gosuda/dsquid-agent/internal/integrations/dalgona"
@@ -47,6 +46,8 @@ const (
 
 var plansViewNames = [4]string{"List (Keyboard-Complete)", "Day", "Week", "Month"}
 
+const sampleRehearsalICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:tui-rehearsal-1@agenda.local\r\nSUMMARY:Quiet Co-Design Sync\r\nDTSTART;TZID=Asia/Seoul:20261226T100000\r\nDTEND;TZID=Asia/Seoul:20261226T110000\r\nATTENDEE:mailto:guest@example.org\r\nATTACH:https://tracker.example.org/pixel.png\r\nBEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
 // Model holds deterministic TUI presentation state backed by Agenda's authoritative Store.
 // Zero background ticker goroutines spin at idle (0 idle FPS).
 type Model struct {
@@ -63,12 +64,14 @@ type Model struct {
 	height         int
 	cursor         int
 
-	capturing      bool
-	capturePrompt  string
-	captureKind    string // "task" | "ask"
-	involvement    domain.InvolvementMode
-	lastAgentReply *dalgona.TurnResponse
-	statusBanner   string
+	capturing         bool
+	capturePrompt     string
+	captureKind       string // "task" | "ask"
+	involvement       domain.InvolvementMode
+	lastAgentReply    *dalgona.TurnResponse
+	lastImportBatchID string
+	exportPreview     string
+	statusBanner      string
 }
 
 // New constructs a TUI Model connected to the local owner Store and optional Dalgona adapter.
@@ -78,17 +81,17 @@ func New(st *store.Store, dal *dalgona.Adapter, mode theme.Mode) Model {
 	}
 	snap, _ := st.Snapshot()
 	return Model{
-		store:       st,
-		dalgona:     dal,
-		auth:        protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: st.ActiveEpoch(), LocalOwner: true},
-		snap:        snap,
-		mode:        mode,
-		palette:     theme.ForMode(mode),
-		surface:     SurfaceToday,
-		plansView:   PlansViewList,
-		width:       110,
-		height:      34,
-		involvement: domain.InvolvementHint,
+		store:        st,
+		dalgona:      dal,
+		auth:         protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: st.ActiveEpoch(), LocalOwner: true},
+		snap:         snap,
+		mode:         mode,
+		palette:      theme.ForMode(mode),
+		surface:      SurfaceToday,
+		plansView:    PlansViewList,
+		width:        110,
+		height:       34,
+		involvement:  domain.InvolvementHint,
 		statusBanner: "Ready · Manual core works offline without a model. Press 'c' to capture, 'f' for voluntary Mindful focus.",
 	}
 }
@@ -271,6 +274,14 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Low-input Silent Rest route without exercise or questionnaire (MND-014, UX-010)
 	case "r":
 		m.toggleSilentRest()
+
+	// Q1 Migration: side-effect-free .ics import rehearsal / batch undo (CAL-017, DOM-013)
+	case "p":
+		m.toggleICSImportRehearsal()
+
+	// Q1 Migration & Portable Exit: sanitized Busy .ics + PRV-019 departure archive preview (CAL-018, UX-011)
+	case "e":
+		m.previewSanitizedExport()
 	}
 	return m, nil
 }
@@ -447,6 +458,58 @@ func (m *Model) toggleSilentRest() {
 	if err == nil {
 		m.statusBanner = "Quiet Rest active (0 exercises, 0 audio, 0 timers). Press 'r' or '!' to Return anytime."
 	}
+}
+
+func (m *Model) toggleICSImportRehearsal() {
+	m.surface = SurfaceLibrary
+	if m.lastImportBatchID != "" {
+		if err := m.store.UndoICSImportBatch(m.lastImportBatchID); err != nil {
+			m.statusBanner = fmt.Sprintf("Import batch undo refused (%s): %s", domain.CodeOf(err), err.Error())
+			return
+		}
+		m.lastImportBatchID = ""
+		m.refreshSnapshot()
+		m.statusBanner = "Undid local .ics import batch cleanly before external publication (DOM-013, CAL-017)."
+		return
+	}
+	srcID := "tui-rehearsal-" + uuid.NewString()[:8]
+	prev, err := m.store.PreviewICSImport(srcID, []byte(sampleRehearsalICS))
+	if err != nil {
+		m.statusBanner = fmt.Sprintf("Import preview failed (%s): %s", domain.CodeOf(err), err.Error())
+		return
+	}
+	batch, err := m.store.CommitICSImport(m.auth, prev.PreviewID, prev.SourceDigest)
+	if err != nil {
+		m.statusBanner = fmt.Sprintf("Import commit failed (%s): %s", domain.CodeOf(err), err.Error())
+		return
+	}
+	m.lastImportBatchID = batch.BatchID
+	m.refreshSnapshot()
+	suppressed := 0
+	if len(prev.Entries) > 0 {
+		suppressed = len(prev.Entries[0].SuppressedEffects)
+	}
+	m.statusBanner = fmt.Sprintf("Committed local .ics import (%d mapped · %d external side effects suppressed · press 'p' to undo).", prev.MappedCount, suppressed)
+}
+
+func (m *Model) previewSanitizedExport() {
+	m.surface = SurfaceLibrary
+	arch, err := m.store.BuildPortableArchive(true)
+	if err != nil {
+		m.statusBanner = fmt.Sprintf("Archive export failed (%s): %s", domain.CodeOf(err), err.Error())
+		return
+	}
+	rep := arch.ICSExport.FidelityReport
+	m.exportPreview = fmt.Sprintf(
+		"Archive %s · Events exported as Busy: %d · Private prep stripped: %d · Protected recovery kept private: %d · Live secrets included: %v · Quarantined outbox effects: %d",
+		arch.ArchiveFormatVersion,
+		rep.ExportedEvents,
+		rep.ExcludedPrivatePrepCount,
+		rep.ExcludedRecoveryBlockCount,
+		arch.LiveSecretsIncluded,
+		arch.QuarantinedEffects,
+	)
+	m.statusBanner = "Previewed sanitized Busy .ics & portable departure archive (zero private notes disclosed)."
 }
 
 func (m *Model) runBoundedAsk(prompt string) {

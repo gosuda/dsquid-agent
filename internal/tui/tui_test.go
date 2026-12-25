@@ -40,6 +40,25 @@ func TestTUIInvariantNavigationDensityDisruptionAndLocalStop(t *testing.T) {
 		t.Fatalf("expected reviewable replan proposal in Plans view, got:\n%s", plansRender)
 	}
 
+	// Q1 Migration in TUI: 'p' commits side-effect-free .ics rehearsal, second 'p' undoes batch, 'e' previews Busy export
+	initialEvents := len(m.snap.Events)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = updated.(Model)
+	if len(m.snap.Events) != initialEvents+1 || m.lastImportBatchID == "" {
+		t.Fatalf("expected 1 imported event and batch receipt after 'p', got events=%d batch=%q", len(m.snap.Events), m.lastImportBatchID)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = updated.(Model)
+	if len(m.snap.Events) != initialEvents || m.lastImportBatchID != "" {
+		t.Fatalf("expected undo after second 'p', got events=%d batch=%q", len(m.snap.Events), m.lastImportBatchID)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	m = updated.(Model)
+	libRender := m.RenderString()
+	if !strings.Contains(libRender, "Archive agenda-archive-v1") || !strings.Contains(libRender, "Live secrets included: false") {
+		t.Fatalf("expected portable archive summary in Library after 'e', got:\n%s", libRender)
+	}
+
 	// Start Mindful focus ('f'), then unconditional Stop ('!')
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	m = updated.(Model)
