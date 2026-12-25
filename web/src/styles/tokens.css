@@ -1,0 +1,319 @@
+/* Agenda Design System — Warm Tactile Minimalism & Neurodivergent Ergonomics (UX-013, UX-014)
+ * Rules enforced:
+ * - Zero gradients, zero decorative urgency, zero automatic motion/animations.
+ * - Semantic light & dark tokens with WCAG 2.2 AA >= 4.5:1 body text contrast.
+ * - Visible, unobscured 2px+ keyboard focus rings.
+ * - >= 44x44px coarse pointer targets on interactive controls.
+ * - Predictable spacing scale: 4, 8, 12, 16, 24, 32, 48, 64px.
+ */
+
+:root,
+[data-theme='light'] {
+  --ag-canvas: #F2EBE1;
+  --ag-surface: #FAF8F2;
+  --ag-surface-warm: #E8DDD0;
+  --ag-surface-tint: #EFE8DC;
+  --ag-border: #C8B5A2;
+  --ag-ink: #2B2625;
+  --ag-ink-secondary: #584D46;
+  --ag-accent: #1E420B;
+  --ag-accent-fg: #FAF8F2;
+  --ag-accent-warm: #8C6547;
+  --ag-caution-bg: #F3E5D5;
+  --ag-caution-ink: #6A3F1C;
+  --ag-danger: #8B2E24;
+  --ag-protected-bg: #E4ECE2;
+  --ag-protected-ink: #1E420B;
+}
+
+[data-theme='dark'] {
+  --ag-canvas: #1C1817;
+  --ag-surface: #2B2625;
+  --ag-surface-warm: #38312E;
+  --ag-surface-tint: #24201F;
+  --ag-border: #564942;
+  --ag-ink: #F2EBE1;
+  --ag-ink-secondary: #D9C3B0;
+  --ag-accent: #9EC785;
+  --ag-accent-fg: #1C1817;
+  --ag-accent-warm: #D9C3B0;
+  --ag-caution-bg: #3C2E22;
+  --ag-caution-ink: #F2D3B1;
+  --ag-danger: #EE9B90;
+  --ag-protected-bg: #263524;
+  --ag-protected-ink: #B7DBA3;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--ag-canvas);
+  color: var(--ag-ink);
+  font-family: 'Hanken Grotesk Variable', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 16px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  font-family: 'Bricolage Grotesque Variable', 'Hanken Grotesk Variable', 'Pretendard', sans-serif;
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+button,
+input,
+select,
+textarea,
+[role='tab'],
+[role='switch'] {
+  font: inherit;
+  min-height: 44px;
+  transition: none !important;
+  animation: none !important;
+}
+
+:focus-visible {
+  outline: 3px solid var(--ag-accent);
+  outline-offset: 2px;
+}
+
+.ag-shell {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.ag-shell[data-density='compact'] {
+  gap: 12px;
+  padding-top: 12px;
+}
+
+.ag-skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 8px;
+  background: var(--ag-accent);
+  color: var(--ag-accent-fg);
+  padding: 12px 16px;
+  border-radius: 8px;
+  z-index: 100;
+}
+
+.ag-skip-link:focus {
+  left: 16px;
+}
+
+.ag-topbar {
+  background: var(--ag-surface);
+  border: 1px solid var(--ag-border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.ag-brand {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.ag-brand-mark {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.ag-brand-sub {
+  font-size: 0.875rem;
+  color: var(--ag-ink-secondary);
+}
+
+.ag-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ag-tab {
+  background: var(--ag-surface-tint);
+  color: var(--ag-ink);
+  border: 1px solid var(--ag-border);
+  border-radius: 8px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.ag-tab[data-selected] {
+  background: var(--ag-accent);
+  color: var(--ag-accent-fg);
+  border-color: var(--ag-accent);
+  font-weight: 600;
+}
+
+.ag-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ag-btn {
+  background: var(--ag-surface-warm);
+  color: var(--ag-ink);
+  border: 1px solid var(--ag-border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.ag-btn-primary {
+  background: var(--ag-accent);
+  color: var(--ag-accent-fg);
+  border-color: var(--ag-accent);
+}
+
+.ag-btn-warm {
+  background: var(--ag-accent-warm);
+  color: #FAF8F2;
+  border-color: var(--ag-accent-warm);
+}
+
+.ag-btn-stop {
+  background: var(--ag-surface);
+  color: var(--ag-danger);
+  border: 2px solid var(--ag-danger);
+  font-weight: 600;
+}
+
+.ag-card {
+  background: var(--ag-surface);
+  border: 1px solid var(--ag-border);
+  border-radius: 12px;
+  padding: 24px;
+}
+
+.ag-shell[data-density='compact'] .ag-card {
+  padding: 16px;
+}
+
+.ag-grid-two {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 24px;
+}
+
+.ag-capture-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.ag-input {
+  flex: 1 1 280px;
+  background: var(--ag-canvas);
+  color: var(--ag-ink);
+  border: 1px solid var(--ag-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+
+.ag-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  background: var(--ag-surface-warm);
+  color: var(--ag-ink);
+  border: 1px solid var(--ag-border);
+}
+
+.ag-badge-protected {
+  background: var(--ag-protected-bg);
+  color: var(--ag-protected-ink);
+  border-color: var(--ag-protected-ink);
+}
+
+.ag-badge-caution {
+  background: var(--ag-caution-bg);
+  color: var(--ag-caution-ink);
+  border-color: var(--ag-caution-ink);
+}
+
+.ag-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ag-list-item {
+  border: 1px solid var(--ag-border);
+  background: var(--ag-canvas);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.ag-muted {
+  color: var(--ag-ink-secondary);
+  font-size: 0.9rem;
+}
+
+.ag-status-bar {
+  background: var(--ag-surface);
+  border: 1px solid var(--ag-border);
+  border-radius: 10px;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.9rem;
+}
+
+.ag-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 16px;
+}
+
+.ag-table th,
+.ag-table td {
+  text-align: left;
+  padding: 12px;
+  border-bottom: 1px solid var(--ag-border);
+}
