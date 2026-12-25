@@ -168,6 +168,7 @@ Start with the [specification index](docs/README.md), then read:
 | What reaches models, plugins or providers? | [Privacy](docs/spec/privacy.md), [plugins](docs/spec/plugins.md), [Dalgona integration](docs/spec/dalgona-integration.md) |
 | What blocks a release? | [Verification](docs/verification.md) and [roadmap](docs/roadmap.md) |
 
-See [contribution rules](CONTRIBUTING.md), [evidence](docs/sources.md) and
-[rights and attribution](NOTICE.md). Implementation advances through the gated
-work packages in the roadmap; unavailable external capabilities remain explicit.
+See [changelog](CHANGELOG.md), [contribution rules](CONTRIBUTING.md),
+[evidence](docs/sources.md) and [rights and attribution](NOTICE.md).
+Implementation advances through the gated work packages in the roadmap;
+unavailable external capabilities remain explicit.
