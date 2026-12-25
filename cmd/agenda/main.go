@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/gosuda/dsquid-agent/internal/api"
@@ -46,6 +47,43 @@ func resolveOwnerToken(listenAddr, envToken string) (string, bool, error) {
 	return hex.EncodeToString(buf), true, nil
 }
 
+// persistEphemeralOwnerTokenFile writes an ephemeral loopback owner token to an
+// owner-only (0600) handoff file so local Web clients can pair without dumping
+// raw Bearer tokens into world-readable stdout logs (ARC-010, PRV-013).
+func persistEphemeralOwnerTokenFile(dsn, token string) (string, bool, error) {
+	basePath, inMem := store.CleanDSNBasePath(dsn)
+	if !inMem && basePath != "" {
+		tokenPath := basePath + ".owner-token"
+		if err := store.WriteOwnerOnlyFileAtomic(tokenPath, []byte(token+"\n")); err != nil {
+			return "", false, err
+		}
+		return tokenPath, false, nil
+	}
+
+	f, err := os.CreateTemp("", "agenda-owner-*.owner-token")
+	if err != nil {
+		return "", false, err
+	}
+	tmpPath := f.Name()
+	if runtime.GOOS != "windows" {
+		if chmodErr := f.Chmod(0o600); chmodErr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return "", false, chmodErr
+		}
+	}
+	if _, writeErr := f.WriteString(token + "\n"); writeErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", false, writeErr
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", false, closeErr
+	}
+	return tmpPath, true, nil
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8480", "Local listen address (non-loopback requires explicit AGENDA_OWNER_TOKEN)")
 	dsn := flag.String("db", "agenda.sqlite", "Encrypted SQLite store path (or :memory:)")
@@ -58,14 +96,19 @@ func main() {
 		log.Fatal(err)
 	}
 
-	st, err := store.Open(*dsn, nil, nil, "linux-host", nil)
+	contentKey, epochKey, err := store.ResolveOrCreateLocalKeyring(*dsn, os.Getenv("AGENDA_CONTENT_KEY"), os.Getenv("AGENDA_EPOCH_KEY"))
+	if err != nil {
+		log.Fatalf("resolve keyring: %v", err)
+	}
+
+	st, err := store.Open(*dsn, contentKey, epochKey, "linux-host", nil)
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
 
 	if *seed {
-		if snap, err := st.Snapshot(); err == nil && len(snap.Tasks) == 0 {
+		if fresh, err := st.IsFreshEmptyWorkspace(); err == nil && fresh {
 			st.SeedSyntheticDemo()
 		}
 	}
@@ -79,7 +122,14 @@ func main() {
 
 	srv := api.NewServer(st, dal, token, *webDir)
 	if generatedEphemeral {
-		fmt.Printf("Agenda host listening on http://%s (epoch %d · generated ephemeral local owner token)\n", *addr, st.ActiveEpoch())
+		tokenPath, cleanupOnExit, pErr := persistEphemeralOwnerTokenFile(*dsn, token)
+		if pErr != nil {
+			log.Fatalf("persist ephemeral owner token file: %v", pErr)
+		}
+		if cleanupOnExit {
+			defer func() { _ = os.Remove(tokenPath) }()
+		}
+		fmt.Printf("Agenda host listening on http://%s (epoch %d · local 0600 owner token file: %s)\n", *addr, st.ActiveEpoch(), tokenPath)
 	} else {
 		fmt.Printf("Agenda host listening on http://%s (epoch %d)\n", *addr, st.ActiveEpoch())
 	}

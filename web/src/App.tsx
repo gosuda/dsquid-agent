@@ -12,6 +12,11 @@ import {
   type InvolvementMode,
   type RSVPState,
 } from './lib/wire';
+import {
+  AgendaHostClient,
+  validateLocalHostBaseUrl,
+  type HostCheckpointRecord,
+} from './lib/client';
 
 type SurfaceKey = 'today' | 'conversations' | 'plans' | 'library';
 
@@ -182,6 +187,17 @@ const INITIAL_ARTIFACTS: ArtifactRecord[] = [
   },
 ];
 
+const INITIAL_CHECKPOINTS: HostCheckpointRecord[] = [
+  {
+    id: '70000000-0000-4000-8000-000000000099',
+    revision: 0,
+    target_kind: 'task',
+    target_id: '30000000-0000-4000-8000-000000000001',
+    accepted_text: 'Verified Day and Week keyboard focus rings',
+    next_concrete_action: 'Test keyboard Enter/Space on List view recurrence badge',
+  },
+];
+
 const SAMPLE_ICS_INPUT = [
   'BEGIN:VCALENDAR',
   'VERSION:2.0',
@@ -225,16 +241,27 @@ export function App(): React.JSX.Element {
   const modalOpenerRef = useRef<HTMLElement | null>(null);
   const quietRestReturnBtnRef = useRef<HTMLButtonElement | null>(null);
   const boundariesCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const hostTokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live Go Host API Pairing (ARC-010, API-002) with graceful Offline Standalone Core fallback
+  const [hostModalOpen, setHostModalOpen] = useState<boolean>(false);
+  const [hostBaseUrlDraft, setHostBaseUrlDraft] = useState<string>('');
+  const [hostTokenDraft, setHostTokenDraft] = useState<string>('');
+  const [hostPairError, setHostPairError] = useState<string>('');
+  const [hostClient, setHostClient] = useState<AgendaHostClient | null>(null);
+  const [ownerEpoch, setOwnerEpoch] = useState<number>(1);
 
   const [tasks, setTasks] = useState<TaskRecord[]>(INITIAL_TASKS);
   const [events, setEvents] = useState<CalendarEventRecord[]>(INITIAL_EVENTS);
   const [blocks, setBlocks] = useState<TimeBlockRecord[]>(INITIAL_BLOCKS);
   const [goals, setGoals] = useState<GoalRecord[]>(INITIAL_GOALS);
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>(INITIAL_ARTIFACTS);
+  const [checkpoints, setCheckpoints] = useState<HostCheckpointRecord[]>(INITIAL_CHECKPOINTS);
 
   const [captureInput, setCaptureInput] = useState<string>('');
   const [captureError, setCaptureError] = useState<string>('');
   const [taskSearch, setTaskSearch] = useState<string>('');
+  const [checkpointStepInput, setCheckpointStepInput] = useState<string>('');
   const [providerStaleBanner, setProviderStaleBanner] = useState<boolean>(false);
 
   const [focusSession, setFocusSession] = useState<{
@@ -299,9 +326,10 @@ export function App(): React.JSX.Element {
   const [erasureReceipt, setErasureReceipt] = useState<ErasureReceiptView | null>(null);
   const [bundleReceipt, setBundleReceipt] = useState<string>('');
 
-  const [memories, setMemories] = useState<Array<{ id: string; statement: string; source: string }>>([
+  const [memories, setMemories] = useState<Array<{ id: string; revision: number; statement: string; source: string }>>([
     {
-      id: 'mem-1',
+      id: '90000000-0000-4000-8000-000000000001',
+      revision: 0,
       statement: 'Keep 25–30m protected quiet decompression after external meetings',
       source: 'Explicit preference set by you',
     },
@@ -310,6 +338,38 @@ export function App(): React.JSX.Element {
   const [statusMessage, setStatusMessage] = useState<string>(
     'Accepted by owner · Manual core works offline without a model.',
   );
+
+  const hydrateFromHost = useCallback(async (client: AgendaHostClient): Promise<void> => {
+    const snap = await client.fetchSnapshot();
+    setOwnerEpoch(snap.owner_epoch);
+    setErasureGen(snap.erasure_generation);
+    setTasks(snap.tasks ?? []);
+    setEvents(snap.events ?? []);
+    setBlocks(snap.blocks ?? []);
+    setGoals(snap.goals ?? []);
+    setCheckpoints(snap.checkpoints ?? []);
+    setArtifacts(
+      (snap.artifacts ?? []).map((a) => ({
+        id: a.id,
+        revision: a.revision,
+        kind: a.kind,
+        title: a.title,
+        body: a.body,
+        citations: (a.citations ?? []).map((c) => c.uri),
+        unresolved_sources: a.unresolved_questions ?? [],
+        source_changed: a.source_changed,
+      })),
+    );
+    setMemories(
+      (snap.memories ?? []).map((m) => ({
+        id: m.id,
+        revision: m.revision,
+        statement: m.statement,
+        source: m.source,
+      })),
+    );
+    setProposal(snap.latest_proposal ?? null);
+  }, []);
 
   const openQuietRestModal = useCallback((): void => {
     if (document.activeElement instanceof HTMLElement) {
@@ -335,14 +395,29 @@ export function App(): React.JSX.Element {
     modalOpenerRef.current?.focus();
   }, []);
 
+  const openHostModal = useCallback((): void => {
+    if (document.activeElement instanceof HTMLElement) {
+      modalOpenerRef.current = document.activeElement;
+    }
+    setHostPairError('');
+    setHostModalOpen(true);
+  }, []);
+
+  const closeHostModal = useCallback((): void => {
+    setHostModalOpen(false);
+    modalOpenerRef.current?.focus();
+  }, []);
+
   useEffect(() => {
-    if (!quietRestOpen && !boundariesOpen) {
+    if (!quietRestOpen && !boundariesOpen && !hostModalOpen) {
       return;
     }
     if (quietRestOpen) {
       quietRestReturnBtnRef.current?.focus();
     } else if (boundariesOpen) {
       boundariesCloseBtnRef.current?.focus();
+    } else if (hostModalOpen) {
+      hostTokenInputRef.current?.focus();
     }
     const onWindowKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
@@ -351,6 +426,8 @@ export function App(): React.JSX.Element {
           closeQuietRestModal();
         } else if (boundariesOpen) {
           closeBoundariesModal();
+        } else if (hostModalOpen) {
+          closeHostModal();
         }
       }
     };
@@ -358,7 +435,50 @@ export function App(): React.JSX.Element {
     return () => {
       window.removeEventListener('keydown', onWindowKeyDown);
     };
-  }, [quietRestOpen, boundariesOpen, closeQuietRestModal, closeBoundariesModal]);
+  }, [
+    quietRestOpen,
+    boundariesOpen,
+    hostModalOpen,
+    closeQuietRestModal,
+    closeBoundariesModal,
+    closeHostModal,
+  ]);
+
+  async function handlePairHostSubmit(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    const trimmed = hostTokenDraft.trim();
+    if (!trimmed) {
+      setHostPairError('Enter your local AGENDA_OWNER_TOKEN to connect, or keep working in Offline Standalone Core.');
+      return;
+    }
+    const urlCheck = validateLocalHostBaseUrl(hostBaseUrlDraft);
+    if (!urlCheck.ok) {
+      setHostPairError(urlCheck.reason);
+      return;
+    }
+    setHostPairError('');
+    const client = new AgendaHostClient(trimmed, urlCheck.baseUrl);
+    try {
+      await hydrateFromHost(client);
+      setHostClient(client);
+      closeHostModal();
+      setStatusMessage('Connected to local encrypted Go host store [Bearer token verified · ARC-010].');
+    } catch (err) {
+      setHostClient(null);
+      setHostPairError(
+        `Could not reach local Go host (${err instanceof Error ? err.message : 'offline'}) — continuing safely in Offline Standalone Core.`,
+      );
+      setStatusMessage('Offline Standalone Core active — local Go host unreachable.');
+    }
+  }
+
+  function handleDisconnectHost(): void {
+    setHostClient(null);
+    setHostTokenDraft('');
+    setHostPairError('');
+    closeHostModal();
+    setStatusMessage('Switched to Offline Standalone Core (zero network requests).');
+  }
 
   const filteredTasks = tasks.filter((tk) => {
     if (tk.archived) return false;
@@ -392,7 +512,7 @@ export function App(): React.JSX.Element {
     }
   }
 
-  function handleCaptureSubmit(e: React.FormEvent): void {
+  async function handleCaptureSubmit(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     const check = validateCaptureTitle(captureInput);
     if (!check.ok) {
@@ -400,10 +520,34 @@ export function App(): React.JSX.Element {
       return;
     }
     setCaptureError('');
+    const newId = crypto.randomUUID();
+    const titleToSave = captureInput;
+
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'task.create',
+          { kind: 'task', id: newId },
+          { kind: 'absent' },
+          { title: titleToSave },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setCaptureInput('');
+          setStatusMessage(`Committed verbatim to encrypted Go store [accepted_by_owner · rev 0]: "${titleToSave}"`);
+          return;
+        }
+        setCaptureError(rep.error?.message ?? 'Host rejected task capture.');
+        return;
+      } catch {
+        // Graceful offline fallback below preserves user's capture!
+      }
+    }
+
     const created: TaskRecord = {
-      id: crypto.randomUUID(),
+      id: newId,
       revision: 0,
-      title: captureInput,
+      title: titleToSave,
       state: 'inbox',
       archived: false,
     };
@@ -412,14 +556,99 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Saved verbatim [accepted_by_owner · rev 0]: "${created.title}"`);
   }
 
-  function handleTaskStart(id: string): void {
+  async function handleSaveCheckpoint(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    const step = checkpointStepInput.trim();
+    if (!step) return;
+    const primaryTask = filteredTasks[0] ?? tasks[0];
+    const targetId = primaryTask ? primaryTask.id : '30000000-0000-4000-8000-000000000001';
+    const targetTitle = primaryTask ? primaryTask.title : 'Current workspace';
+    const cpId = crypto.randomUUID();
+
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'checkpoint.save',
+          { kind: 'checkpoint', id: cpId },
+          { kind: 'absent' },
+          {
+            target_kind: 'task',
+            target_id: targetId,
+            accepted_text: `Paused cleanly on ${targetTitle}`,
+            next_concrete_action: step,
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setCheckpointStepInput('');
+          setStatusMessage('Saved resumption checkpoint to encrypted Go store [PROD-009].');
+          return;
+        }
+      } catch {
+        // Fall through to local checkpoint save
+      }
+    }
+
+    setCheckpoints((prev) => [
+      ...prev,
+      {
+        id: cpId,
+        revision: 0,
+        target_kind: 'task',
+        target_id: targetId,
+        accepted_text: `Paused cleanly on ${targetTitle}`,
+        next_concrete_action: step,
+      },
+    ]);
+    setCheckpointStepInput('');
+    setStatusMessage('Saved resumption checkpoint breadcrumb [accepted_by_owner · PROD-009].');
+  }
+
+  async function handleTaskStart(id: string): Promise<void> {
+    const targetTask = tasks.find((t) => t.id === id);
+    if (hostClient && targetTask) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'task.start',
+          { kind: 'task', id },
+          { kind: 'revision', revision: targetTask.revision },
+          {},
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Task marked Active on Go host [accepted_by_owner · zero automatic timer started].');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setTasks((prev) =>
       prev.map((t) => (t.id === id ? { ...t, state: 'active', revision: t.revision + 1 } : t)),
     );
     setStatusMessage('Task marked Active [accepted_by_owner · zero automatic timer or monitoring started].');
   }
 
-  function handleTaskToggleDone(id: string): void {
+  async function handleTaskToggleDone(id: string): Promise<void> {
+    const targetTask = tasks.find((t) => t.id === id);
+    if (hostClient && targetTask) {
+      const op = targetTask.state === 'done' ? 'task.restore' : 'task.complete';
+      try {
+        const rep = await hostClient.dispatchCommand(
+          op,
+          { kind: 'task', id },
+          { kind: 'revision', revision: targetTask.revision },
+          {},
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage(`Task state updated via ${op} [accepted_by_owner].`);
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setTasks((prev) =>
       prev.map((t) => {
         if (t.id !== id) return t;
@@ -439,7 +668,25 @@ export function App(): React.JSX.Element {
     );
   }
 
-  function handleRemoveWorkBlock(blockId: string): void {
+  async function handleRemoveWorkBlock(blockId: string): Promise<void> {
+    const targetBlk = blocks.find((b) => b.id === blockId);
+    if (hostClient && targetBlk) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'block.delete',
+          { kind: 'block', id: blockId },
+          { kind: 'revision', revision: targetBlk.revision },
+          {},
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Removed work reservation block; the underlying task and its deadline remain intact.');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setBlocks((prev) => prev.filter((b) => b.id !== blockId));
     setStatusMessage('Removed work reservation block; the underlying task and its deadline remain intact.');
   }
@@ -464,7 +711,31 @@ export function App(): React.JSX.Element {
     );
   }
 
-  function handleDisruption(kind: 'make_today_smaller' | 'running_late' | 'something_changed'): void {
+  async function handleDisruption(kind: 'make_today_smaller' | 'running_late' | 'something_changed'): Promise<void> {
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'plan.disrupt',
+          { kind: 'proposal', id: crypto.randomUUID() },
+          { kind: 'absent' },
+          {
+            disruption: kind,
+            horizon_date: '2026-12-25',
+            zone: 'Asia/Seoul',
+            late_minutes: 20,
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setSurface('plans');
+          setStatusMessage(`Reviewable proposal ready from Go host (${kind}) — inspect scope in Plans before accepting.`);
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+
     const protectedTitles = blocks.filter((b) => b.protected || b.pinned).map((b) => b.title);
     const deltas: ReplanProposalRecord['deltas'] = [];
     const unplaced: string[] = [];
@@ -554,8 +825,26 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Reviewable proposal ready (${kind}) — inspect scope in Plans before accepting.`);
   }
 
-  function handleAcceptProposal(): void {
+  async function handleAcceptProposal(): Promise<void> {
     if (!proposal) return;
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'plan.accept',
+          { kind: 'plan', id: crypto.randomUUID() },
+          { kind: 'revision', revision: 0 },
+          { proposal_id: proposal.id },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setProposal(null);
+          setStatusMessage('Accepted schedule delta on Go host [accepted_by_owner · tasks and recovery blocks intact].');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setBlocks((prev) => {
       const next: TimeBlockRecord[] = [];
       for (const b of prev) {
@@ -579,7 +868,22 @@ export function App(): React.JSX.Element {
     setStatusMessage('Accepted schedule delta [accepted_by_owner · tasks and recovery blocks intact].');
   }
 
-  function handleRunWASIPacingPlugin(): void {
+  async function handleRunWASIPacingPlugin(): Promise<void> {
+    if (hostClient) {
+      try {
+        const out = await hostClient.invokeWASIPacing();
+        const pl = out.placements[0];
+        setWasiProposal({
+          packageId: 'agenda.plugin.gentle-pacing@1.0.0 (wasi-preview1 · live wazero)',
+          summary: out.summary,
+          placement: pl ? `${pl.start_at}–${pl.end_at} · ${pl.reason}` : 'No placement suggested',
+        });
+        setStatusMessage('Executed live wazero WASI preview1 pacing plugin on Go host [PLG-004..PLG-008].');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const firstTask = tasks[0];
     const targetTitle = firstTask ? firstTask.title : 'Primary task';
     setWasiProposal({
@@ -616,7 +920,7 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Generated ${involvement} response [0 execution authority enlarged].`);
   }
 
-  function handleRunBoundedResearch(e: React.FormEvent): void {
+  async function handleRunBoundedResearch(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     const check = validatePublicResearchUrl(researchUrl);
     if (!check.ok) {
@@ -625,6 +929,33 @@ export function App(): React.JSX.Element {
       return;
     }
     setResearchError('');
+    const { cleaned, neutralizedCount } = neutralizeUntrustedExcerpt(researchExcerpt);
+
+    if (hostClient) {
+      try {
+        const art = await hostClient.runBoundedResearch({
+          topic: researchTopic.trim() || 'Public Source Synthesis',
+          involvement,
+          url: check.url,
+          excerpt: researchExcerpt,
+          available: researchReachable,
+        });
+        setResearchResult({
+          title: art.title,
+          body: art.body,
+          citations: (art.citations ?? []).map((c) => c.uri),
+          unavailable: art.unresolved_questions ?? [],
+          neutralized: researchReachable ? neutralizedCount : 0,
+        });
+        setStatusMessage(
+          'Synthesized bounded public research via Go host G1 broker [SSRF & injection fenced · DAL-008, PROD-014].',
+        );
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+
     if (!researchReachable) {
       setResearchResult({
         title: `Research Brief: ${researchTopic.trim() || 'Untitled Topic'}`,
@@ -636,7 +967,6 @@ export function App(): React.JSX.Element {
       setStatusMessage('Research completed with honest unavailable-source marker (zero fabricated citations · PROD-014).');
       return;
     }
-    const { cleaned, neutralizedCount } = neutralizeUntrustedExcerpt(researchExcerpt);
     setResearchResult({
       title: `Research Brief: ${researchTopic.trim() || 'Public Source Synthesis'}`,
       body: `Verified public excerpt from ${check.url}:\n"${cleaned}"`,
@@ -649,10 +979,33 @@ export function App(): React.JSX.Element {
     );
   }
 
-  function handlePromoteBriefToLibrary(): void {
+  async function handlePromoteBriefToLibrary(): Promise<void> {
     if (!researchResult) return;
+    const newId = crypto.randomUUID();
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'artifact.save',
+          { kind: 'artifact', id: newId },
+          { kind: 'absent' },
+          {
+            kind: 'brief',
+            title: researchResult.title,
+            body: researchResult.body,
+            involvement,
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Saved accepted research brief to encrypted Go Library (independent of chat lifetime · PROD-001).');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     const item: ArtifactRecord = {
-      id: crypto.randomUUID(),
+      id: newId,
       revision: 0,
       kind: 'brief',
       title: researchResult.title,
@@ -665,7 +1018,32 @@ export function App(): React.JSX.Element {
     setStatusMessage('Saved accepted research brief to Library (independent of conversation lifetime · PROD-001).');
   }
 
-  function handleScopedConversationErasure(): void {
+  async function handleScopedConversationErasure(): Promise<void> {
+    if (hostClient) {
+      try {
+        const rcpt = await hostClient.executeScopedErasure({
+          scopeId: `erase-web-${erasureGen + 1}`,
+          pairedDeviceOnline: !phoneOfflinePending,
+        });
+        await hydrateFromHost(hostClient);
+        setAgentOutput(null);
+        setResearchResult(null);
+        setErasureReceipt({
+          scopeId: rcpt.scope_id,
+          generation: rcpt.erasure_generation,
+          phase: rcpt.phase,
+          pairedDeviceStatus: rcpt.paired_device_status,
+          providerStatus: rcpt.provider_status,
+          markedArtifacts: rcpt.marked_source_changed_artifacts.length,
+        });
+        setStatusMessage(
+          `Scoped erasure committed on Go host (gen ${rcpt.erasure_generation}); Library briefs preserved (PRV-004, PRV-014).`,
+        );
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const nextGen = erasureGen + 1;
     setErasureGen(nextGen);
     setAgentOutput(null);
@@ -686,10 +1064,24 @@ export function App(): React.JSX.Element {
     );
   }
 
-  function handleIssueAndroidBundle(): void {
+  async function handleIssueAndroidBundle(): Promise<void> {
+    if (hostClient) {
+      try {
+        const bnd = await hostClient.issueScheduleBundle('android-companion', 7);
+        setBundleReceipt(
+          `Bundle ${bnd.bundle_id} · Coverage: 7 days (valid until ${bnd.valid_until}) · HMAC-SHA-256 signed · Install state: ${
+            phoneOfflinePending ? 'pending_install' : 'installed_complete'
+          } · Medical-alarm reliability promised: false (NOT-011, NOT-015)`,
+        );
+        setStatusMessage('Issued live 7-day HMAC-signed reminder bundle from Go host.');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const validUntil = '2027-01-01T00:00:00Z';
     setBundleReceipt(
-      `Bundle bnd-7d-epoch1 · Coverage: 7 days (valid until ${validUntil}) · HMAC-SHA-256 signed · Install state: ${
+      `Bundle bnd-7d-epoch${ownerEpoch} · Coverage: 7 days (valid until ${validUntil}) · HMAC-SHA-256 signed · Install state: ${
         phoneOfflinePending ? 'pending_install' : 'installed_complete'
       } · Medical-alarm reliability promised: false (NOT-011, NOT-015)`,
     );
@@ -784,6 +1176,8 @@ export function App(): React.JSX.Element {
     );
     setStatusMessage('Previewed sanitized Busy iCalendar export & fidelity report (zero private notes disclosed).');
   }
+
+  const latestCheckpoint = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
 
   return (
     <div data-theme={themeMode} className="ag-root">
@@ -890,11 +1284,11 @@ export function App(): React.JSX.Element {
               {compactDensity ? 'Density: Compact' : 'Density: Spacious'}
             </button>
 
-            <button
-              type="button"
-              className="ag-btn"
-              onClick={openBoundariesModal}
-            >
+            <button type="button" className="ag-btn" onClick={openHostModal}>
+              {hostClient ? 'Host: Live Encrypted Store' : 'Host: Offline Core'}
+            </button>
+
+            <button type="button" className="ag-btn" onClick={openBoundariesModal}>
               Boundaries &amp; Matrix
             </button>
           </div>
@@ -945,7 +1339,7 @@ export function App(): React.JSX.Element {
 
         {/* Direct Verbatim Capture + Zero-Explanation Disruption Controls (UX-003, UX-006) */}
         <section className="ag-card" aria-label="Direct capture and day adjustments">
-          <form onSubmit={handleCaptureSubmit} className="ag-capture-form">
+          <form onSubmit={(e) => void handleCaptureSubmit(e)} className="ag-capture-form">
             <label htmlFor="direct-capture-input" className="ag-overline">
               Direct Capture
             </label>
@@ -972,21 +1366,21 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="ag-btn ag-btn-warm"
-              onClick={() => handleDisruption('make_today_smaller')}
+              onClick={() => void handleDisruption('make_today_smaller')}
             >
               Make today smaller
             </button>
             <button
               type="button"
               className="ag-btn"
-              onClick={() => handleDisruption('running_late')}
+              onClick={() => void handleDisruption('running_late')}
             >
               I&apos;m running late
             </button>
             <button
               type="button"
               className="ag-btn"
-              onClick={() => handleDisruption('something_changed')}
+              onClick={() => void handleDisruption('something_changed')}
             >
               Something changed
             </button>
@@ -1049,7 +1443,7 @@ export function App(): React.JSX.Element {
                           <button
                             type="button"
                             className="ag-btn"
-                            onClick={() => handleTaskStart(tk.id)}
+                            onClick={() => void handleTaskStart(tk.id)}
                           >
                             Start
                           </button>
@@ -1057,7 +1451,7 @@ export function App(): React.JSX.Element {
                         <button
                           type="button"
                           className="ag-btn ag-btn-primary"
-                          onClick={() => handleTaskToggleDone(tk.id)}
+                          onClick={() => void handleTaskToggleDone(tk.id)}
                         >
                           {tk.state === 'done' ? 'Restore' : 'Complete'}
                         </button>
@@ -1065,6 +1459,33 @@ export function App(): React.JSX.Element {
                     </li>
                   ))}
                 </ul>
+
+                {/* Resumption Checkpoint Breadcrumb (PROD-009, UX-004) */}
+                <div className="ag-callout" style={{ marginTop: 20 }}>
+                  <span className="ag-overline">Resumption Checkpoint · Stepping Away Cleanly (PROD-009)</span>
+                  {latestCheckpoint && (
+                    <p className="ag-muted" style={{ margin: '6px 0 12px' }}>
+                      <strong>Latest breadcrumb:</strong> {latestCheckpoint.accepted_text} →{' '}
+                      <em>{latestCheckpoint.next_concrete_action}</em>
+                    </p>
+                  )}
+                  <form onSubmit={(e) => void handleSaveCheckpoint(e)} className="ag-capture-form">
+                    <label htmlFor="checkpoint-step-input" className="ag-overline">
+                      Next Step
+                    </label>
+                    <input
+                      id="checkpoint-step-input"
+                      className="ag-input"
+                      type="text"
+                      value={checkpointStepInput}
+                      onChange={(e) => setCheckpointStepInput(e.target.value)}
+                      placeholder="Leave one concrete next step for whenever you return…"
+                    />
+                    <button type="submit" className="ag-btn">
+                      Save Checkpoint
+                    </button>
+                  </form>
+                </div>
               </section>
 
               <section className="ag-card" aria-labelledby="today-schedule-heading">
@@ -1149,7 +1570,7 @@ export function App(): React.JSX.Element {
                         <button
                           type="button"
                           className="ag-btn"
-                          onClick={() => handleRemoveWorkBlock(blk.id)}
+                          onClick={() => void handleRemoveWorkBlock(blk.id)}
                         >
                           Unschedule Block
                         </button>
@@ -1239,7 +1660,7 @@ export function App(): React.JSX.Element {
                   Fetches public HTTPS sources only, neutralizes prompt injections as inert data, and <em>never fabricates unavailable citations</em>.
                 </p>
 
-                <form onSubmit={handleRunBoundedResearch} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 16 }}>
+                <form onSubmit={(e) => void handleRunBoundedResearch(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 16 }}>
                   <label htmlFor="research-topic-input" className="ag-overline">
                     Brief Topic
                   </label>
@@ -1317,7 +1738,11 @@ export function App(): React.JSX.Element {
                         <strong>Unavailable / unverified:</strong> {researchResult.unavailable.join(', ')}
                       </div>
                     )}
-                    <button type="button" className="ag-btn ag-btn-primary" onClick={handlePromoteBriefToLibrary}>
+                    <button
+                      type="button"
+                      className="ag-btn ag-btn-primary"
+                      onClick={() => void handlePromoteBriefToLibrary()}
+                    >
                       Accept &amp; Save Brief to Library
                     </button>
                   </div>
@@ -1357,7 +1782,7 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     className="ag-btn ag-btn-warm"
-                    onClick={handleRunWASIPacingPlugin}
+                    onClick={() => void handleRunWASIPacingPlugin()}
                   >
                     Run WASI Pacing Plugin
                   </button>
@@ -1406,7 +1831,11 @@ export function App(): React.JSX.Element {
                     ))}
                   </ul>
                   <div className="ag-controls-row">
-                    <button type="button" className="ag-btn ag-btn-primary" onClick={handleAcceptProposal}>
+                    <button
+                      type="button"
+                      className="ag-btn ag-btn-primary"
+                      onClick={() => void handleAcceptProposal()}
+                    >
                       Accept Proposed Changes
                     </button>
                     <button type="button" className="ag-btn" onClick={() => setProposal(null)}>
@@ -1416,62 +1845,64 @@ export function App(): React.JSX.Element {
                 </div>
               )}
 
-              <table className="ag-table" aria-label={`Schedule ${plansView} view`}>
-                <thead>
-                  <tr>
-                    <th>Kind</th>
-                    <th>Time (Asia/Seoul)</th>
-                    <th>Title</th>
-                    <th>Authority / Scope</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {events.map((ev) => (
-                    <tr key={ev.id}>
-                      <td>Appointment</td>
-                      <td>
-                        {ev.start_at.slice(11, 16)}–{ev.end_at.slice(11, 16)}
-                      </td>
-                      <td>{ev.title}</td>
-                      <td>
-                        <label>
-                          Scope:{' '}
-                          <select
-                            aria-label={`Recurrence scope for ${ev.title}`}
-                            className="ag-input"
-                            style={{ minWidth: 180 }}
-                            value={ev.recurrence_scope ?? 'instance'}
-                            onChange={(e) => {
-                              const nextScope = e.target.value as 'single' | 'instance' | 'following' | 'series';
-                              setEvents((prev) =>
-                                prev.map((item) =>
-                                  item.id === ev.id ? { ...item, recurrence_scope: nextScope } : item,
-                                ),
-                              );
-                              setStatusMessage(`Explicit recurrence edit scope set to "${nextScope}" before commitment (CAL-005).`);
-                            }}
-                          >
-                            <option value="single">Single event</option>
-                            <option value="instance">This instance only</option>
-                            <option value="following">This and following</option>
-                            <option value="series">Entire series</option>
-                          </select>
-                        </label>
-                      </td>
+              <div className="ag-table-scroll">
+                <table className="ag-table" aria-label={`Schedule ${plansView} view`}>
+                  <thead>
+                    <tr>
+                      <th>Kind</th>
+                      <th>Time (Asia/Seoul)</th>
+                      <th>Title</th>
+                      <th>Authority / Scope</th>
                     </tr>
-                  ))}
-                  {blocks.map((b) => (
-                    <tr key={b.id}>
-                      <td>Time Block ({b.role})</td>
-                      <td>
-                        {b.start_at.slice(11, 16)}–{b.end_at.slice(11, 16)}
-                      </td>
-                      <td>{b.title}</td>
-                      <td>{b.protected ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {events.map((ev) => (
+                      <tr key={ev.id}>
+                        <td>Appointment</td>
+                        <td>
+                          {ev.start_at.slice(11, 16)}–{ev.end_at.slice(11, 16)}
+                        </td>
+                        <td>{ev.title}</td>
+                        <td>
+                          <label>
+                            Scope:{' '}
+                            <select
+                              aria-label={`Recurrence scope for ${ev.title}`}
+                              className="ag-input"
+                              style={{ minWidth: 180 }}
+                              value={ev.recurrence_scope ?? 'instance'}
+                              onChange={(e) => {
+                                const nextScope = e.target.value as 'single' | 'instance' | 'following' | 'series';
+                                setEvents((prev) =>
+                                  prev.map((item) =>
+                                    item.id === ev.id ? { ...item, recurrence_scope: nextScope } : item,
+                                  ),
+                                );
+                                setStatusMessage(`Explicit recurrence edit scope set to "${nextScope}" before commitment (CAL-005).`);
+                              }}
+                            >
+                              <option value="single">Single event</option>
+                              <option value="instance">This instance only</option>
+                              <option value="following">This and following</option>
+                              <option value="series">Entire series</option>
+                            </select>
+                          </label>
+                        </td>
+                      </tr>
+                    ))}
+                    {blocks.map((b) => (
+                      <tr key={b.id}>
+                        <td>Time Block ({b.role})</td>
+                        <td>
+                          {b.start_at.slice(11, 16)}–{b.end_at.slice(11, 16)}
+                        </td>
+                        <td>{b.title}</td>
+                        <td>{b.protected ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
               <h3 style={{ marginTop: 28 }}>Goals &amp; Definition of Enough</h3>
               <ul className="ag-list">
@@ -1611,7 +2042,21 @@ export function App(): React.JSX.Element {
                         type="button"
                         className="ag-btn"
                         onClick={() => {
-                          setMemories((prev) => prev.filter((x) => x.id !== m.id));
+                          if (hostClient) {
+                            void hostClient
+                              .dispatchCommand(
+                                'memory.forget',
+                                { kind: 'memory', id: m.id },
+                                { kind: 'revision', revision: m.revision },
+                                {},
+                              )
+                              .then(() => hydrateFromHost(hostClient))
+                              .catch(() => {
+                                setMemories((prev) => prev.filter((x) => x.id !== m.id));
+                              });
+                          } else {
+                            setMemories((prev) => prev.filter((x) => x.id !== m.id));
+                          }
                           setStatusMessage('Forgot remembered fact and excluded it from future model projections (PRV-003).');
                         }}
                       >
@@ -1634,14 +2079,14 @@ export function App(): React.JSX.Element {
                   <button
                     type="button"
                     className="ag-btn"
-                    onClick={handleIssueAndroidBundle}
+                    onClick={() => void handleIssueAndroidBundle()}
                   >
                     Issue 7-Day Android Bundle
                   </button>
                   <button
                     type="button"
                     className="ag-btn ag-btn-stop"
-                    onClick={handleScopedConversationErasure}
+                    onClick={() => void handleScopedConversationErasure()}
                   >
                     Erase Conversation Scope
                   </button>
@@ -1727,6 +2172,73 @@ export function App(): React.JSX.Element {
           </div>
         )}
 
+        {/* Local Encrypted Go Host Pairing Modal (ARC-010, API-002, UX-014) */}
+        {hostModalOpen && (
+          <div className="ag-modal-backdrop">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="host-pairing-title"
+              className="ag-card ag-modal-panel"
+            >
+              <span className="ag-overline">Local Encrypted Host Transport · ARC-010</span>
+              <h2 id="host-pairing-title" style={{ marginTop: 4 }}>
+                Pair Local Go Host or Work Offline
+              </h2>
+              <p className="ag-editorial-sub">
+                Connect to <code>cmd/agenda</code> using your local Bearer owner token (or <code>&lt;db&gt;.owner-token</code> file) to synchronize with the encrypted SQLite store, or <em>work completely offline with zero network calls</em>.
+              </p>
+
+              <form onSubmit={(e) => void handlePairHostSubmit(e)} style={{ marginTop: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <label htmlFor="host-baseurl-input" className="ag-overline">
+                  Local Host Base URL (Optional · Loopback Only)
+                </label>
+                <input
+                  id="host-baseurl-input"
+                  className="ag-input"
+                  type="text"
+                  value={hostBaseUrlDraft}
+                  onChange={(e) => setHostBaseUrlDraft(e.target.value)}
+                  placeholder="Blank for same-origin, or http://127.0.0.1:8480"
+                />
+
+                <label htmlFor="host-token-input" className="ag-overline">
+                  Local Owner Bearer Token (AGENDA_OWNER_TOKEN)
+                </label>
+                <input
+                  ref={hostTokenInputRef}
+                  id="host-token-input"
+                  className="ag-input"
+                  type="password"
+                  value={hostTokenDraft}
+                  onChange={(e) => setHostTokenDraft(e.target.value)}
+                  placeholder="Paste token from AGENDA_OWNER_TOKEN or <db>.owner-token…"
+                />
+
+                {hostPairError && (
+                  <p role="alert" style={{ color: 'var(--ag-danger)', margin: 0 }}>
+                    {hostPairError}
+                  </p>
+                )}
+
+                <div className="ag-controls-row">
+                  <button type="submit" className="ag-btn ag-btn-primary">
+                    Connect &amp; Hydrate Snapshot
+                  </button>
+                  {hostClient && (
+                    <button type="button" className="ag-btn" onClick={handleDisconnectHost}>
+                      Switch to Offline Core
+                    </button>
+                  )}
+                  <button type="button" className="ag-btn" onClick={closeHostModal}>
+                    Close
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
         {/* Declared Compatibility Matrix & Privacy Inventory Modal (CAL-001, PRV-001, UX-014) */}
         {boundariesOpen && (
           <div className="ag-modal-backdrop">
@@ -1744,26 +2256,28 @@ export function App(): React.JSX.Element {
                 Agenda states exact provider limits up front rather than <em>claiming silent universal parity</em>.
               </p>
 
-              <table className="ag-table" aria-label="Published compatibility matrix">
-                <thead>
-                  <tr>
-                    <th>Workflow</th>
-                    <th>Native</th>
-                    <th>Google Calendar</th>
-                    <th>Explicit Limits</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {COMPATIBILITY_MATRIX.map((row) => (
-                    <tr key={row.workflow}>
-                      <td>{row.workflow}</td>
-                      <td>{row.native}</td>
-                      <td>{row.google}</td>
-                      <td>{row.limits}</td>
+              <div className="ag-table-scroll">
+                <table className="ag-table" aria-label="Published compatibility matrix">
+                  <thead>
+                    <tr>
+                      <th>Workflow</th>
+                      <th>Native</th>
+                      <th>Google Calendar</th>
+                      <th>Explicit Limits</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {COMPATIBILITY_MATRIX.map((row) => (
+                      <tr key={row.workflow}>
+                        <td>{row.workflow}</td>
+                        <td>{row.native}</td>
+                        <td>{row.google}</td>
+                        <td>{row.limits}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
               <div className="ag-controls-row" style={{ marginTop: 20 }}>
                 <button
@@ -1791,7 +2305,7 @@ export function App(): React.JSX.Element {
                 ? 'Mindful: Stopped (Local Suppression Fence Active)'
                 : 'Mindful: Voluntary Idle'}
             {phoneOfflinePending ? ' · Paired Phone: Pending Acknowledgement' : ''}
-            {` · Erasure Gen ${erasureGen}`}
+            {` · Epoch ${ownerEpoch} · Erasure Gen ${erasureGen}`}
           </span>
         </footer>
       </div>

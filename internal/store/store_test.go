@@ -1,6 +1,9 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -165,5 +168,110 @@ func TestEncryptedAtRestReplayErasureFenceBlockMoveAndTombstoneNonReuse(t *testi
 	s.Vault().SetLocked(true)
 	if _, err := s.Snapshot(); domain.CodeOf(err) != domain.ErrStorageUnavailable {
 		t.Fatalf("expected strict lock to withhold content access, got %v", err)
+	}
+}
+
+func TestSQLiteRestartPreservesVaultKeyringErasureFencesAndRetiredEpochs(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "agenda-persistent.sqlite")
+
+	// Partial env override MUST fail closed without writing env secret to disk (PRV-008)
+	partialKey := strings.Repeat("a", 64)
+	if _, _, err := ResolveOrCreateLocalKeyring(dbPath, partialKey, ""); domain.CodeOf(err) != domain.ErrStorageUnavailable {
+		t.Fatalf("expected partial env keyring override rejected, got %v", err)
+	}
+	if _, statErr := os.Stat(dbPath + ".keys"); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no keyring file written on partial env rejection, got statErr=%v", statErr)
+	}
+
+	// Verify file:// URI DSN normalization
+	uriDSN := "file://" + dbPath + "?_pragma=busy_timeout(5000)"
+	ck1, ek1, err := ResolveOrCreateLocalKeyring(uriDSN, "", "")
+	if err != nil {
+		t.Fatalf("create keyring via file:// DSN: %v", err)
+	}
+	st1, err := Open(dbPath, ck1, ek1, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open persistent store 1: %v", err)
+	}
+
+	if fresh, err := st1.IsFreshEmptyWorkspace(); err != nil || !fresh {
+		t.Fatalf("expected brand-new vault IsFreshEmptyWorkspace=true, got fresh=%v err=%v", fresh, err)
+	}
+
+	auth1 := protocol.AuthContext{
+		PrincipalScope: "owner:local",
+		DeviceID:       "linux-host",
+		OwnerEpoch:     st1.ActiveEpoch(),
+		LocalOwner:     true,
+	}
+	keepCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000901","idempotency_key":"00000000-0000-4000-8000-000000000902","operation":"task.create","target":{"kind":"task","id":"00000000-0000-4000-8000-000000000911"},"precondition":{"kind":"absent"},"payload":{"title":"Surviving Persistent Task"}}`
+	eraseTaskCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000903","idempotency_key":"00000000-0000-4000-8000-000000000904","operation":"task.create","target":{"kind":"task","id":"00000000-0000-4000-8000-000000000922"},"precondition":{"kind":"absent"},"payload":{"title":"Erased Before Restart"}}`
+	if r := st1.Dispatch(auth1, []byte(keepCmd)); r.Outcome != protocol.OutcomeCommitted {
+		t.Fatalf("commit keep task: %+v", r)
+	}
+	if r := st1.Dispatch(auth1, []byte(eraseTaskCmd)); r.Outcome != protocol.OutcomeCommitted {
+		t.Fatalf("commit erase task: %+v", r)
+	}
+
+	if _, err := st1.ExecuteScopedErasure("persist-erase-1", []protocol.Target{{Kind: "task", ID: "00000000-0000-4000-8000-000000000922"}}, true, false); err != nil {
+		t.Fatalf("scoped erasure before restart: %v", err)
+	}
+	genBeforeClose := st1.ErasureGeneration()
+	epochBeforeClose := st1.RetireEpoch(1) // advances activeEpoch to 2
+	if err := st1.Close(); err != nil {
+		t.Fatalf("close store 1: %v", err)
+	}
+
+	// Verify insecure 0644 keyring permissions are rejected on Unix (PRV-008)
+	keyPath := dbPath + ".keys"
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(keyPath, 0o644); err != nil {
+			t.Fatalf("chmod 0644: %v", err)
+		}
+		if _, _, err := ResolveOrCreateLocalKeyring(dbPath, "", ""); domain.CodeOf(err) != domain.ErrStorageUnavailable {
+			t.Fatalf("expected insecure 0644 keyring permissions rejected, got %v", err)
+		}
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			t.Fatalf("restore chmod 0600: %v", err)
+		}
+	}
+
+	// Reopen with persisted keyring -> verify decrypted task, retired epoch, and erasure fence survive restart!
+	ck2, ek2, err := ResolveOrCreateLocalKeyring(dbPath, "", "")
+	if err != nil {
+		t.Fatalf("reload keyring: %v", err)
+	}
+	st2, err := Open(dbPath, ck2, ek2, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("reopen persistent store 2: %v", err)
+	}
+	defer st2.Close()
+
+	if fresh, err := st2.IsFreshEmptyWorkspace(); err != nil || fresh {
+		t.Fatalf("expected non-fresh workspace after restart/erasure, got fresh=%v err=%v", fresh, err)
+	}
+
+	if st2.ActiveEpoch() != epochBeforeClose || st2.ErasureGeneration() != genBeforeClose {
+		t.Fatalf("expected epoch=%d gen=%d after restart, got epoch=%d gen=%d",
+			epochBeforeClose, genBeforeClose, st2.ActiveEpoch(), st2.ErasureGeneration())
+	}
+
+	snap, err := st2.Snapshot()
+	if err != nil || len(snap.Tasks) != 1 || snap.Tasks[0].Title != "Surviving Persistent Task" {
+		t.Fatalf("expected 1 decrypted surviving task after restart, got %+v err=%v", snap.Tasks, err)
+	}
+
+	// Stale epoch 1 command MUST be rejected with epoch_retired after restart
+	staleAuth := protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: 1, LocalOwner: true}
+	if rep := st2.Dispatch(staleAuth, []byte(keepCmd)); rep.Outcome != protocol.OutcomeRejected || rep.Error.Code != domain.ErrEpochRetired {
+		t.Fatalf("expected retired epoch 1 rejected after restart, got %+v", rep)
+	}
+
+	// Re-targeting erased task 0922 under active epoch 2 MUST be rejected by reloaded erasure fence!
+	activeAuth := protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: 2, LocalOwner: true}
+	resurrectCmd := `{"schema_version":"1","command_id":"00000000-0000-4000-8000-000000000905","idempotency_key":"00000000-0000-4000-8000-000000000906","operation":"task.create","target":{"kind":"task","id":"00000000-0000-4000-8000-000000000922"},"precondition":{"kind":"absent"},"payload":{"title":"Resurrected After Restart"}}`
+	if rep := st2.Dispatch(activeAuth, []byte(resurrectCmd)); rep.Outcome != protocol.OutcomeRejected || rep.Error.Code != domain.ErrStateConflict {
+		t.Fatalf("expected durable erasure fence to block re-creation after restart, got %+v", rep)
 	}
 }

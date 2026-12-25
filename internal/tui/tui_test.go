@@ -9,7 +9,7 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/theme"
 )
 
-func TestTUIInvariantNavigationDensityDisruptionWASIAndErasure(t *testing.T) {
+func TestTUIInvariantNavigationDensityDisruptionResearchCheckpointWASIAndErasure(t *testing.T) {
 	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -35,6 +35,33 @@ func TestTUIInvariantNavigationDensityDisruptionWASIAndErasure(t *testing.T) {
 		t.Fatal("expected compact density active")
 	}
 
+	// Save a Resumption Checkpoint ('C') on Today (PROD-009, UX-004)
+	initialCheckpoints := len(m.snap.Checkpoints)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'C', Text: "C"})
+	m = updated.(Model)
+	for _, r := range "Open row 2" {
+		if r == ' ' {
+			updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+		} else {
+			updated, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		m = updated.(Model)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if len(m.snap.Checkpoints) != initialCheckpoints+1 {
+		t.Fatalf("expected checkpoint saved via 'C', got %d checkpoints", len(m.snap.Checkpoints))
+	}
+
+	// G1 Bounded Public Web Research-to-Brief synthesis ('R') neutralizes injection & blocks SSRF
+	initialArts := len(m.snap.Artifacts)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'R', Text: "R"})
+	m = updated.(Model)
+	convRender := m.RenderString()
+	if len(m.snap.Artifacts) != initialArts+1 || !strings.Contains(convRender, "G1 PUBLIC WEB RESEARCH BRIEF") {
+		t.Fatalf("expected G1 research brief saved to Library and shown in Conversations, got:\n%s", convRender)
+	}
+
 	// Trigger "Make today smaller" ('m') -> switches to Plans with reviewable proposal
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
 	m = updated.(Model)
@@ -43,12 +70,12 @@ func TestTUIInvariantNavigationDensityDisruptionWASIAndErasure(t *testing.T) {
 		t.Fatalf("expected reviewable replan proposal in Plans view, got:\n%s", plansRender)
 	}
 
-	// X1 WASI preview1 sandboxed pacing plugin ('w') -> executes wazero module and shows inert proposal
+	// X1 WASI preview1 sandboxed pacing plugin ('w') -> executes wazero module and preserves plugin diagnostics
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'w', Text: "w"})
 	m = updated.(Model)
 	wasiRender := m.RenderString()
-	if !strings.Contains(wasiRender, "SANDBOXED WASI PREVIEW1 PACING PROPOSAL") {
-		t.Fatalf("expected WASI pacing proposal in Plans view, got:\n%s", wasiRender)
+	if !strings.Contains(wasiRender, "SANDBOXED WASI PREVIEW1 PACING PROPOSAL") || len(m.pluginHost.Diagnostics()) == 0 {
+		t.Fatalf("expected WASI pacing proposal & preserved diagnostics in Plans view, got:\n%s", wasiRender)
 	}
 
 	// Boundary inspector ('b') + multi-phase scoped erasure ('E')

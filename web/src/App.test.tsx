@@ -1,9 +1,19 @@
-import { describe, expect, it } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { App } from './App';
-import { CommandEnvelopeSchema, validateCaptureTitle, validatePublicResearchUrl } from './lib/wire';
+import { validateLocalHostBaseUrl } from './lib/client';
+import {
+  CommandEnvelopeSchema,
+  validateCaptureTitle,
+  validatePublicResearchUrl,
+  type ReplanProposalRecord,
+} from './lib/wire';
 import * as v from 'valibot';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
   it('keeps the 4 invariant destinations (Today, Conversations, Plans, Library) across density changes and keyboard arrow navigation (UX-001, UX-A01)', () => {
@@ -46,6 +56,168 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     fireEvent.click(screen.getByRole('button', { name: /Make today smaller/i }));
     expect(screen.getByText(/Reviewable Replan Delta/i)).toBeInTheDocument();
     expect(screen.getByText(/Protected recovery break kept untouched/i)).toBeInTheDocument();
+  });
+
+  it('saves a concrete resumption checkpoint breadcrumb in Today before stepping away (PROD-009, UX-004)', () => {
+    render(<App />);
+    const cpInput = screen.getByPlaceholderText(/Leave one concrete next step/i);
+    fireEvent.change(cpInput, { target: { value: 'Reopen row 3 of compatibility table' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Checkpoint' }));
+    expect(screen.getByText(/Reopen row 3 of compatibility table/i)).toBeInTheDocument();
+  });
+
+  it('enforces loopback-only custom host base URLs, clears stale initial checkpoints on empty snapshot, and routes capture/disruption/research through Go host (ARC-010, API-002, PROD-010, PROD-014)', async () => {
+    expect(validateLocalHostBaseUrl('').ok).toBe(true);
+    expect(validateLocalHostBaseUrl('http://127.0.0.1:8480').ok).toBe(true);
+    expect(validateLocalHostBaseUrl('http://localhost:8480').ok).toBe(true);
+    expect(validateLocalHostBaseUrl('https://remote.example.com:8480').ok).toBe(false);
+
+    const dispatchedOperations: string[] = [];
+    let researchHitCount = 0;
+    let hostProposal: ReplanProposalRecord | undefined;
+    let hostTasks = [
+      {
+        id: '30000000-0000-4000-8000-000000000077',
+        revision: 0,
+        title: 'Live Encrypted Host Task',
+        state: 'ready',
+        archived: false,
+      },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('Authorization')).toBe('Bearer test-owner-token-256');
+      expect(url.startsWith('http://127.0.0.1:8480/api/v1/')).toBe(true);
+
+      if (url.endsWith('/api/v1/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            owner_epoch: 2,
+            erasure_generation: 3,
+            tasks: hostTasks,
+            goals: [],
+            events: [],
+            blocks: [],
+            checkpoints: [],
+            artifacts: [],
+            memories: [],
+            latest_proposal: hostProposal,
+            ai_status: 'Manual Core Active',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.endsWith('/api/v1/commands')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        expect(v.safeParse(CommandEnvelopeSchema, body).success).toBe(true);
+        const op = String(body.operation ?? '');
+        dispatchedOperations.push(op);
+
+        if (op === 'task.create') {
+          const payload = body.payload as { title?: string };
+          hostTasks = [
+            {
+              id: (body.target as { id: string }).id,
+              revision: 0,
+              title: payload.title ?? 'Captured',
+              state: 'inbox',
+              archived: false,
+            },
+            ...hostTasks,
+          ];
+        } else if (op === 'plan.disrupt') {
+          hostProposal = {
+            id: (body.target as { id: string }).id,
+            disruption: 'make_today_smaller',
+            summary: 'Live host smaller-day proposal preserving recovery',
+            explanation_basis: ['Protected recovery untouched'],
+            deltas: [],
+            protected_unchanged: ['Protected recovery'],
+            unplaced_tasks: [],
+            remaining_conflicts: [],
+          };
+        } else if (op === 'plan.accept') {
+          hostProposal = undefined;
+        }
+
+        return new Response(
+          JSON.stringify({
+            schema_version: '1',
+            command_id: body.command_id,
+            outcome: 'committed',
+            committed_revision: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.endsWith('/api/v1/research')) {
+        researchHitCount += 1;
+        return new Response(
+          JSON.stringify({
+            id: '80000000-0000-4000-8000-000000000088',
+            revision: 0,
+            kind: 'brief',
+            title: 'Live Go Broker Brief',
+            body: 'Synthesized by Go G1 ResearchBroker with injection neutralized',
+            citations: [{ id: 'web-src-1', title: 'W3C', uri: 'https://www.w3.org/TR/WCAG22/' }],
+            unresolved_questions: [],
+            source_changed: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<App />);
+    expect(screen.getByText(/Verified Day and Week keyboard focus rings/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Host: Offline Core/i }));
+    const baseUrlInput = screen.getByLabelText(/Local Host Base URL/i);
+    fireEvent.change(baseUrlInput, { target: { value: 'http://127.0.0.1:8480' } });
+    const tokenInput = screen.getByLabelText(/Local Owner Bearer Token/i);
+    fireEvent.change(tokenInput, { target: { value: 'test-owner-token-256' } });
+    fireEvent.click(screen.getByRole('button', { name: /Connect & Hydrate Snapshot/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Live Encrypted Host Task')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Host: Live Encrypted Store/i })).toBeInTheDocument();
+    // Stale offline INITIAL_CHECKPOINTS must be cleared when host returns checkpoints: []
+    expect(screen.queryByText(/Verified Day and Week keyboard focus rings/i)).not.toBeInTheDocument();
+
+    const captureBox = screen.getByRole('textbox', { name: /^Direct Capture$/i });
+    fireEvent.change(captureBox, { target: { value: 'Full-stack Valibot Command' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Capture/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Full-stack Valibot Command')).toBeInTheDocument();
+    });
+
+    // Trigger live plan.disrupt + plan.accept against Go host
+    fireEvent.click(screen.getByRole('button', { name: /Make today smaller/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Live host smaller-day proposal preserving recovery')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Accept Proposed Changes/i }));
+    await waitFor(() => {
+      expect(screen.queryByText('Live host smaller-day proposal preserving recovery')).not.toBeInTheDocument();
+    });
+
+    // Trigger live /api/v1/research against Go host
+    fireEvent.click(screen.getByRole('tab', { name: 'Conversations' }));
+    fireEvent.click(screen.getByRole('button', { name: /Synthesize Grounded Brief/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Live Go Broker Brief')).toBeInTheDocument();
+    });
+
+    expect(dispatchedOperations).toEqual(['task.create', 'plan.disrupt', 'plan.accept']);
+    expect(researchHitCount).toBe(1);
   });
 
   it('moves focus into WAI-ARIA dialogs on open, closes via window Escape, and restores focus to the trigger button (UX-014)', () => {

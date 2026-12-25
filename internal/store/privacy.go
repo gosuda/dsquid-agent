@@ -74,13 +74,19 @@ func (s *Store) ExecuteScopedErasure(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	s.erasureGen++
-	gen := s.erasureGen
+	nextGen := s.erasureGen + 1
 	nowStr := time.Now().UTC().Format(time.RFC3339)
+
+	if _, err := tx.Exec(`
+		INSERT INTO store_meta (key, int_val) VALUES ('erasure_generation', ?)
+		ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val
+	`, nextGen); err != nil {
+		return ErasureReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
 
 	receipt := ErasureReceipt{
 		ScopeID:                  scopeID,
-		ErasureGeneration:        gen,
+		ErasureGeneration:        nextGen,
 		Phase:                    "fenced",
 		PurgedTargets:            make([]string, 0, len(targets)),
 		UncertainAdmittedEffects: make([]string, 0),
@@ -90,6 +96,7 @@ func (s *Store) ExecuteScopedErasure(
 
 	erasedIDSet := make(map[string]bool, len(targets))
 	erasedConversationScope := false
+	pendingFences := make(map[string]int64, len(targets))
 
 	for i, tgt := range targets {
 		key := tgt.Kind + ":" + tgt.ID
@@ -101,10 +108,10 @@ func (s *Store) ExecuteScopedErasure(
 		if _, err := tx.Exec(`
 			INSERT OR REPLACE INTO erasure_fences (scope_id, target_key, generation, phase, created_at)
 			VALUES (?, ?, ?, 'fenced', ?)
-		`, fenceID, key, gen, nowStr); err != nil {
+		`, fenceID, key, nextGen, nowStr); err != nil {
 			return ErasureReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
 		}
-		s.erasedTargets[key] = gen
+		pendingFences[key] = nextGen
 
 		// Purge local aggregate ciphertext while retaining tombstone (PRV-014)
 		if _, err := tx.Exec(`
@@ -178,6 +185,11 @@ func (s *Store) ExecuteScopedErasure(
 
 	if err := tx.Commit(); err != nil {
 		return ErasureReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+
+	s.erasureGen = nextGen
+	for k, g := range pendingFences {
+		s.erasedTargets[k] = g
 	}
 
 	receipt.LocalCompleted = true

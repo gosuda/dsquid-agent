@@ -2,8 +2,8 @@
  * Rules enforced:
  * - Zero gradients, zero decorative urgency, zero automatic motion/animations.
  * - Semantic light & dark tokens with WCAG 2.2 AA >= 4.5:1 body text contrast.
- * - Visible, unobscured 3px keyboard focus rings.
- * - >= 44x44px coarse pointer targets on interactive controls.
+ * - Visible, unobscured 3px keyboard focus rings and Forced Colors compatibility.
+ * - >= 44x44px coarse pointer targets and horizontal reflow containers on tables.
  * - Predictable spacing scale: 4, 8, 12, 16, 24, 32, 48, 64px.
  */
 
@@ -268,7 +268,7 @@ textarea,
 
 .ag-grid-two {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
   gap: 24px;
 }
 
@@ -378,10 +378,15 @@ textarea,
   font-size: 0.875rem;
 }
 
+.ag-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 16px;
+}
+
 .ag-table {
   width: 100%;
   border-collapse: collapse;
-  margin-top: 16px;
 }
 
 .ag-table th {
@@ -398,4 +403,37 @@ textarea,
   text-align: left;
   padding: 12px;
   border-bottom: 1px solid var(--ag-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .ag-card,
+  .ag-topbar,
+  .ag-list-item,
+  .ag-callout,
+  .ag-status-bar,
+  .ag-btn,
+  .ag-tab {
+    border: 2px solid CanvasText;
+  }
+
+  .ag-tab[aria-selected='true'],
+  .ag-btn-primary {
+    outline: 3px solid Highlight;
+    outline-offset: -3px;
+  }
+
+  :focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
 }

@@ -87,7 +87,7 @@ func (m Model) RenderString() string {
 		)
 	}
 
-	// 3. Capture / Search / Ask Bar (UX-003, PRV-007)
+	// 3. Capture / Search / Checkpoint / Ask Bar (UX-003, PROD-009, PRV-007)
 	var captureBar string
 	if m.capturing {
 		title := "DIRECT CAPTURE (verbatim · no project/date required)"
@@ -96,6 +96,8 @@ func (m Model) RenderString() string {
 			title = fmt.Sprintf("ASK AGENDA (requested involvement: %s)", m.involvement)
 		case "search":
 			title = "UNLOCKED IN-MEMORY TASK FILTER (0 plaintext search index on disk)"
+		case "checkpoint":
+			title = "RESUMPTION CHECKPOINT (save concrete next step before stepping away · PROD-009)"
 		}
 		captureBar = cardStyle.Render(
 			accentBadge.Render(title) + "\n" +
@@ -120,7 +122,7 @@ func (m Model) RenderString() string {
 	// 5. Fixed Bottom Dock: Status + Accessible Keyboard Controls
 	statusLine := cardStyle.Render(
 		accentBadge.Render("STATUS · ") + m.statusBanner + "\n" +
-			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [/] Filter  [m/l/g] Disruptions  [w] WASI Pacing  [f/z] Mindful/Ground  [b] Boundaries  [p/e] .ics  [!] Stop  [q] Quit"),
+			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [C] Checkpoint  [/] Filter  [m/l/g] Disruptions  [R] G1 Research  [w] WASI  [f/z] Mindful/Ground  [b] Boundaries  [p/e] .ics  [!] Stop  [q] Quit"),
 	)
 
 	sections := []string{topRow, metaRow}
@@ -192,7 +194,7 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 	var cpSection string
 	if len(m.snap.Checkpoints) > 0 {
 		cp := m.snap.Checkpoints[len(m.snap.Checkpoints)-1]
-		cpSection = "\n" + accent.Render("RESUMPTION CHECKPOINT") + "\n  " + cp.AcceptedText +
+		cpSection = "\n" + accent.Render("RESUMPTION CHECKPOINT ([C] to save new step)") + "\n  " + cp.AcceptedText +
 			"\n  " + muted.Render("Resume step: "+cp.NextConcreteAct)
 	}
 
@@ -200,7 +202,7 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 		"  [m] Make today smaller   [l] I'm running late   [g] Something changed"
 
 	return card.Render(
-		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore  [/] Filter)") + "\n" +
+		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore  [C] Checkpoint  [/] Filter)") + "\n" +
 			strings.Join(nextLines, "\n") +
 			cpSection + "\n\n" +
 			accent.Render("GENUINE COMMITMENTS, TRANSITIONS & RECOVERY") + "\n" +
@@ -210,10 +212,10 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 }
 
 func (m Model) renderConversations(card, accent, muted lipgloss.Style) string {
-	invLine := fmt.Sprintf("Requested involvement (PROD-018): [%s]  (Press [i] to switch Hint / Critique / Guided Practice / Finished Artifact; [a] to Ask)", m.involvement)
+	invLine := fmt.Sprintf("Requested involvement (PROD-018): [%s]  (Press [i] to switch Hint / Critique / Guided Practice / Finished Artifact; [a] to Ask; [R] for G1 Research Brief)", m.involvement)
 	var out string
 	if m.lastAgentReply == nil {
-		out = muted.Render("No active model turn. Core planning, reminders, and editing work independently of inference.\nPress [a] to request a bounded hint, critique, practice prompt, or editable draft.")
+		out = muted.Render("No active model turn. Core planning, reminders, and editing work independently of inference.\nPress [a] to request a bounded hint, critique, practice prompt, or editable draft, or [R] to synthesize an SSRF-fenced public research brief.")
 	} else {
 		r := m.lastAgentReply
 		out = fmt.Sprintf("Mode honored: %s  │  Trace unit: %s  │  Execution granted: %v\n\n%s\n\n%s\n  • %s",
@@ -221,10 +223,19 @@ func (m Model) renderConversations(card, accent, muted lipgloss.Style) string {
 			accent.Render("ADJACENT CHECKABLE BASIS & UNRESOLVED LIMITS:"),
 			strings.Join(append(r.CheckableBasis, r.Unresolved...), "\n  • "))
 	}
+
+	var researchBox string
+	if m.lastResearchArt != nil {
+		ra := m.lastResearchArt
+		researchBox = "\n\n" + accent.Render("G1 PUBLIC WEB RESEARCH BRIEF (SSRF & Injection Fenced · Saved to Library)") + "\n" +
+			"  " + ra.Body + "\n" +
+			muted.Render(fmt.Sprintf("  Verified citations: %d  │  Blocked/unavailable warnings: %s", len(ra.Citations), strings.Join(ra.UnresolvedQuestions, " | ")))
+	}
+
 	return card.Render(
 		accent.Render("CONVERSATIONS · BOUNDED RESEARCH & DRAFTING") + "\n" +
 			muted.Render(m.snap.AIStatus) + "\n" +
-			invLine + "\n\n" + out,
+			invLine + "\n\n" + out + researchBox,
 	)
 }
 

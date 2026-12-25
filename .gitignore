@@ -6,6 +6,8 @@ web/dist/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.keys
+*.owner-token
 agenda
 agenda-tui
 agenda-gui

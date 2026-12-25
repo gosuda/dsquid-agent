@@ -14,18 +14,30 @@ import (
 )
 
 func main() {
-	dsn := flag.String("db", ":memory:", "Encrypted SQLite store path")
+	dsn := flag.String("db", ":memory:", "Encrypted SQLite store path (use agenda.sqlite to share persistent state)")
 	dark := flag.Bool("dark", false, "Start in low-sensory evening dark theme")
+	seed := flag.Bool("seed-demo", true, "Seed synthetic neurodivergent-ergonomic demo records when empty")
 	printOnce := flag.Bool("print-once", false, "Render initial view to stdout and exit")
 	flag.Parse()
 
-	st, err := store.Open(*dsn, nil, nil, "linux-host", nil)
+	contentKey, epochKey, err := store.ResolveOrCreateLocalKeyring(*dsn, os.Getenv("AGENDA_CONTENT_KEY"), os.Getenv("AGENDA_EPOCH_KEY"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to resolve keyring: %v\n", err)
+		os.Exit(1)
+	}
+
+	st, err := store.Open(*dsn, contentKey, epochKey, "linux-host", nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to open store: %v\n", err)
 		os.Exit(1)
 	}
 	defer st.Close()
-	st.SeedSyntheticDemo()
+
+	if *seed {
+		if fresh, err := st.IsFreshEmptyWorkspace(); err == nil && fresh {
+			st.SeedSyntheticDemo()
+		}
+	}
 
 	dal := dalgona.NewAdapter("")
 	_ = dal.Negotiate(dalgona.Capabilities{
