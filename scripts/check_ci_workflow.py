@@ -10,6 +10,10 @@ from pathlib import Path
 USES_LINE = re.compile(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$")
 PINNED_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 JOB_HEADER = re.compile(r"^  ([a-z0-9][a-z0-9_-]*):\s*$")
+JOB_PERMISSIONS = re.compile(r"^\s{4}permissions:\s*$", re.MULTILINE)
+WRITE_PERMISSION = re.compile(r"^\s*[a-z-]+:\s*write\b", re.MULTILINE)
+
+CHECKOUT_REF_EXPR = "ref: ${{ github.event.pull_request.head.sha || github.sha }}"
 
 REQUIRED_GIO_APT_PACKAGES: tuple[str, ...] = (
     "gcc",
@@ -116,17 +120,30 @@ def validate_common_workflow_guards(workflow: ParsedWorkflow) -> None:
         raise WorkflowContractError(
             f"{workflow.source}: missing least-privilege 'permissions: contents: read'"
         )
+    if WRITE_PERMISSION.search(text) is not None:
+        raise WorkflowContractError(
+            f"{workflow.source}: write token permissions are forbidden"
+        )
     if "cancel-in-progress: true" not in text:
         raise WorkflowContractError(
             f"{workflow.source}: missing concurrency 'cancel-in-progress: true'"
         )
-    if "pull_request:" not in text or "workflow_dispatch:" not in text:
+    if (
+        "pull_request:" not in text
+        or "push:\n    branches: [main]" not in text
+        or "workflow_dispatch:" not in text
+    ):
         raise WorkflowContractError(
-            f"{workflow.source}: must trigger on pull_request, push, "
-            "and workflow_dispatch"
+            f"{workflow.source}: must trigger on pull_request, push (branches: [main]),"
+            " and workflow_dispatch"
         )
 
     for job_id, block in workflow.jobs.items():
+        if JOB_PERMISSIONS.search(block) is not None:
+            raise WorkflowContractError(
+                f"{workflow.source} ({job_id}): job-level 'permissions:' "
+                "overrides are forbidden"
+            )
         if "runs-on: ubuntu-24.04" not in block:
             raise WorkflowContractError(
                 f"{workflow.source} ({job_id}): must pin 'runs-on: ubuntu-24.04'"
@@ -135,10 +152,20 @@ def validate_common_workflow_guards(workflow: ParsedWorkflow) -> None:
             raise WorkflowContractError(
                 f"{workflow.source} ({job_id}): missing 'timeout-minutes:' bound"
             )
-        if "persist-credentials: false" not in block:
+        checkout_count = block.count("uses: actions/checkout@")
+        if checkout_count < 1:
             raise WorkflowContractError(
-                f"{workflow.source} ({job_id}): checkout must set "
+                f"{workflow.source} ({job_id}): missing 'actions/checkout' step"
+            )
+        if block.count("persist-credentials: false") < checkout_count:
+            raise WorkflowContractError(
+                f"{workflow.source} ({job_id}): every checkout step must set "
                 "'persist-credentials: false'"
+            )
+        if block.count(CHECKOUT_REF_EXPR) < checkout_count:
+            raise WorkflowContractError(
+                f"{workflow.source} ({job_id}): every checkout step must pin "
+                f"'{CHECKOUT_REF_EXPR}'"
             )
         if (
             "EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}"
@@ -182,10 +209,11 @@ def validate_extended_ci_workflow(
                 f"package '{pkg}'"
             )
     for required_cmd in (
+        'CGO_ENABLED: "1"',
         "go-version-file: go.mod",
         "go mod verify",
         "go test -count=1 -race ./...",
-        "go build ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui",
+        "./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui",
     ):
         if required_cmd not in go_block:
             raise WorkflowContractError(
@@ -208,28 +236,7 @@ def validate_extended_ci_workflow(
             )
 
 
-def check_ci_workflows(root: Path) -> tuple[int, int]:
-    active_path = root / ".github" / "workflows" / "specs.yml"
-    extended_path = root / "scripts" / "ci-specs-extended.yml"
-    active = parse_workflow_text(
-        active_path.read_text(encoding="utf-8"),
-        active_path.relative_to(root).as_posix(),
-    )
-    extended = parse_workflow_text(
-        extended_path.read_text(encoding="utf-8"),
-        extended_path.relative_to(root).as_posix(),
-    )
-    validate_extended_ci_workflow(active, extended)
-    return len(extended.jobs), len(extended.uses_refs)
-
-
-def run_self_tests(root: Path) -> None:
-    active_text = (root / ".github" / "workflows" / "specs.yml").read_text(
-        encoding="utf-8"
-    )
-    extended_text = (root / "scripts" / "ci-specs-extended.yml").read_text(
-        encoding="utf-8"
-    )
+def run_counterexample_suite(active_text: str, extended_text: str) -> None:
     active = parse_workflow_text(active_text, ".github/workflows/specs.yml")
 
     # Counterexample 1: floating action tag must be rejected.
@@ -242,7 +249,9 @@ def run_self_tests(root: Path) -> None:
     except WorkflowContractError:
         pass
     else:
-        raise AssertionError("Expected unpinned GitHub Action tag to fail validation")
+        raise WorkflowContractError(
+            "Self-test failed: unpinned GitHub Action tag passed validation"
+        )
 
     # Counterexample 2: missing libxfixes-dev must be rejected.
     missing_xfixes = extended_text.replace("            libxfixes-dev\n", "")
@@ -254,9 +263,11 @@ def run_self_tests(root: Path) -> None:
     except WorkflowContractError:
         pass
     else:
-        raise AssertionError("Expected missing libxfixes-dev to fail validation")
+        raise WorkflowContractError(
+            "Self-test failed: missing libxfixes-dev passed validation"
+        )
 
-    # Counterexample 3: missing persist-credentials: false must be rejected.
+    # Counterexample 3: missing persist-credentials: false on any checkout step fails.
     leaky_creds = extended_text.replace("persist-credentials: false", "clean: true", 1)
     parsed_leaky_creds = parse_workflow_text(
         leaky_creds, "counterexample-persist-creds.yml"
@@ -266,9 +277,55 @@ def run_self_tests(root: Path) -> None:
     except WorkflowContractError:
         pass
     else:
-        raise AssertionError(
-            "Expected missing persist-credentials: false to fail validation"
+        raise WorkflowContractError(
+            "Self-test failed: missing persist-credentials: false passed validation"
         )
+
+    # Counterexample 4: job-level permissions escalation must be rejected.
+    escalated_perms = extended_text.replace(
+        "  go-test-race:\n",
+        "  go-test-race:\n    permissions:\n      contents: write\n",
+        1,
+    )
+    parsed_escalated = parse_workflow_text(
+        escalated_perms, "counterexample-job-permissions.yml"
+    )
+    try:
+        validate_extended_ci_workflow(active, parsed_escalated)
+    except WorkflowContractError:
+        pass
+    else:
+        raise WorkflowContractError(
+            "Self-test failed: job-level permissions escalation passed validation"
+        )
+
+
+def check_ci_workflows(root: Path) -> tuple[int, int]:
+    active_path = root / ".github" / "workflows" / "specs.yml"
+    extended_path = root / "scripts" / "ci-specs-extended.yml"
+    active_text = active_path.read_text(encoding="utf-8")
+    extended_text = extended_path.read_text(encoding="utf-8")
+    active = parse_workflow_text(
+        active_text,
+        active_path.relative_to(root).as_posix(),
+    )
+    extended = parse_workflow_text(
+        extended_text,
+        extended_path.relative_to(root).as_posix(),
+    )
+    validate_extended_ci_workflow(active, extended)
+    run_counterexample_suite(active_text, extended_text)
+    return len(extended.jobs), len(extended.uses_refs)
+
+
+def run_self_tests(root: Path) -> None:
+    active_text = (root / ".github" / "workflows" / "specs.yml").read_text(
+        encoding="utf-8"
+    )
+    extended_text = (root / "scripts" / "ci-specs-extended.yml").read_text(
+        encoding="utf-8"
+    )
+    run_counterexample_suite(active_text, extended_text)
 
 
 def main() -> None:

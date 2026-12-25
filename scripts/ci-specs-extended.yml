@@ -47,6 +47,8 @@ jobs:
   go-test-race:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,7 +87,9 @@ jobs:
       - name: Run Go race tests
         run: go test -count=1 -race ./...
       - name: Build CLI, TUI, and native Gio GUI binaries
-        run: go build ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
+        run: |
+          mkdir -p "${RUNNER_TEMP:-/tmp}/agenda-bin"
+          go build -o "${RUNNER_TEMP:-/tmp}/agenda-bin/" ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
 
   web-test-and-build:
     runs-on: ubuntu-24.04

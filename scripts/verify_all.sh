@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+BUILD_DIR="$(mktemp -d)"
 cleanup() {
-  rm -f agenda agenda-tui agenda-gui
+  rm -rf "$BUILD_DIR"
 }
 trap cleanup EXIT
 
@@ -16,12 +20,12 @@ uv run pyright
 
 echo "==> [2/3] Verifying Go core, encrypted SQLite store, WASI plugin host, Q1 migration, TUI, and Gio GUI..."
 go mod verify
-go test -count=1 -race ./...
-go build ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
+CGO_ENABLED=1 go test -count=1 -race ./...
+CGO_ENABLED=1 go build -o "$BUILD_DIR/" ./cmd/agenda ./cmd/agenda-tui ./cmd/agenda-gui
 
 echo "==> [3/3] Verifying React + Vite + Park UI + Valibot Web client..."
 (
-  cd web
+  cd "$ROOT_DIR/web"
   npm install --no-audit --no-fund
   npm test
   npm run build
