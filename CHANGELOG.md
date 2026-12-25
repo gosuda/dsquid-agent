@@ -84,10 +84,13 @@ accessible TUI, native Gio desktop GUI, and React/Vite/Valibot Web surfaces.
 
 #### 1. `cmd/agenda` — Authenticated local HTTP host & Web API server
 
-Builds and runs the loopback-bound Go owner host (`ARC-010`). When
+Builds and runs the loopback-bound Go owner host (`ARC-010`). Flags: `-addr`
+(default `127.0.0.1:8480`; non-loopback requires `AGENDA_OWNER_TOKEN`), `-db`
+(default `agenda.sqlite`, or `:memory:`), `-web-dir` (default `web/dist`), and
+`-seed-demo` (default `true`; pass `-seed-demo=false` for an empty vault). When
 `AGENDA_OWNER_TOKEN` is omitted on loopback, `agenda` writes an owner-only
-(`0600`) `<db>.owner-token` handoff file for pairing with the Web client without
-printing raw Bearer secrets to stdout (`PRV-013`).
+(`0600`) `<db>.owner-token` handoff file without printing raw Bearer secrets to
+stdout (`PRV-013`).
 
 ```sh
 go build -o agenda ./cmd/agenda
@@ -96,13 +99,15 @@ go build -o agenda ./cmd/agenda
 AGENDA_OWNER_TOKEN="$(openssl rand -hex 32)" ./agenda -addr 127.0.0.1:8480 -db agenda.sqlite
 
 # Option B: Auto-generated 0600 handoff file (agenda.sqlite.owner-token)
-./agenda -addr 127.0.0.1:8480 -db agenda.sqlite
+./agenda -addr 127.0.0.1:8480 -db agenda.sqlite -seed-demo=false
 ```
 
 #### 2. `cmd/agenda-tui` — Zero-idle-FPS Bubble Tea v2 terminal workspace
 
-Builds and runs the keyboard-driven terminal surface sharing the same encrypted
-SQLite vault (`agenda.sqlite` + `0600` `agenda.sqlite.keys`):
+Builds and runs the keyboard-driven terminal surface. Flags: `-db` (default
+`:memory:`; pass `-db agenda.sqlite` to share the persistent vault via `0600`
+`agenda.sqlite.keys`), `-dark` (start in low-sensory dark mode), `-seed-demo`
+(default `true`), and `-print-once` (render initial frame to stdout and exit):
 
 ```sh
 go build -o agenda-tui ./cmd/agenda-tui
@@ -110,19 +115,25 @@ go build -o agenda-tui ./cmd/agenda-tui
 ```
 
 Key bindings: `1`–`4` or `Tab` switch *Today* / *Conversations* / *Plans* /
-*Library*; `n` captures a task; `s` or `Space` starts a task without starting a
-timer; `/` filters unlocked tasks in memory; `C` records a resumption
-checkpoint; `z` triggers `Pause & Ground`; `R` synthesizes a `G1` research
-brief; `w` invokes the WASI preview1 pacing plugin; `p` / `e` previews `.ics`
-imports or exports sanitized `Busy` calendars; `b` / `E` inspects 7-day bundles
-or runs scoped erasure.
+*Library*; `j` / `k` or arrow keys move selection; `c` captures a task verbatim;
+`s` starts the selected task without starting a timer; `x` or `Enter` completes
+or restores a task (or accepts a pending replan proposal in *Plans*); `/`
+filters unlocked tasks in memory; `C` records a resumption checkpoint; `f`
+starts or pauses voluntary Mindful focus, `z` triggers `Pause & Ground`, and `!`
+triggers unconditional local stop; `m` / `l` / `g` propose zero-explanation
+disruption replans; `R` synthesizes a `G1` research brief; `w` invokes the WASI
+preview1 pacing plugin; `p` / `e` previews `.ics` imports or exports sanitized
+`Busy` calendars; `b` / `E` inspects 7-day bundles or runs scoped erasure; `t` /
+`d` toggle theme and density; `q` quits.
 
 #### 3. `cmd/agenda-gui` — Native Gio desktop GUI
 
 Builds and launches the immediate-mode native desktop window (`>= 44dp` targets,
 light/dark token toggle, unlocked task search, non-timer `Start`, resumption
 checkpoints, `Pause & Ground`, `G1` research synthesis, WASI pacing proposals,
-7-day companion bundles, and scoped erasure):
+7-day companion bundles, and scoped erasure). Flags: `-db` (default `:memory:`;
+pass `-db agenda.sqlite` for shared persistent storage), `-dark`, and
+`-seed-demo`:
 
 ```sh
 CGO_ENABLED=1 go build -o agenda-gui ./cmd/agenda-gui
