@@ -29,13 +29,33 @@ func isInMemoryDSN(dsn string) bool {
 	return strings.Contains(lower, "mode=memory") || strings.HasPrefix(lower, "file::memory:")
 }
 
-func keyringPathForDSN(dsn string) string {
+// CleanDSNBasePath extracts the filesystem SQLite path from a DSN or file: URI,
+// returning ("", true) when the DSN denotes an in-memory SQLite database.
+func CleanDSNBasePath(dsn string) (string, bool) {
+	if isInMemoryDSN(dsn) {
+		return "", true
+	}
 	cleaned := strings.TrimSpace(dsn)
-	cleaned = strings.TrimPrefix(cleaned, "file:")
 	if idx := strings.IndexByte(cleaned, '?'); idx >= 0 {
 		cleaned = cleaned[:idx]
 	}
-	return cleaned + ".keys"
+	if strings.HasPrefix(strings.ToLower(cleaned), "file://") {
+		cleaned = cleaned[len("file://"):]
+		if strings.HasPrefix(strings.ToLower(cleaned), "localhost/") {
+			cleaned = cleaned[len("localhost"):]
+		}
+		if runtime.GOOS == "windows" && len(cleaned) >= 3 && cleaned[0] == '/' && cleaned[2] == ':' {
+			cleaned = cleaned[1:]
+		}
+	} else if strings.HasPrefix(strings.ToLower(cleaned), "file:") {
+		cleaned = cleaned[len("file:"):]
+	}
+	return cleaned, false
+}
+
+func keyringPathForDSN(dsn string) string {
+	base, _ := CleanDSNBasePath(dsn)
+	return base + ".keys"
 }
 
 func decode32ByteHexKey(name, rawHex string) ([]byte, error) {
@@ -60,39 +80,38 @@ func generate32RandomBytes() ([]byte, error) {
 // without plaintext fallback (PRV-007, PRV-008).
 //
 // Precedence:
-//  1. Explicit AGENDA_CONTENT_KEY / AGENDA_EPOCH_KEY hex environment overrides.
+//  1. Explicit AGENDA_CONTENT_KEY + AGENDA_EPOCH_KEY hex environment pair (partial overrides fail closed so env secrets are never written to disk).
 //  2. Ephemeral random keys when dsn is ":memory:" (or SQLite mode=memory).
 //  3. Owner-only (0600) local keyring file "<dsn>.keys" alongside the SQLite file.
 func ResolveOrCreateLocalKeyring(dsn, envContentHex, envEpochHex string) ([]byte, []byte, error) {
-	var contentKey, epochKey []byte
-	var err error
-
-	if strings.TrimSpace(envContentHex) != "" {
-		contentKey, err = decode32ByteHexKey("AGENDA_CONTENT_KEY", envContentHex)
+	hasContentEnv := strings.TrimSpace(envContentHex) != ""
+	hasEpochEnv := strings.TrimSpace(envEpochHex) != ""
+	if hasContentEnv != hasEpochEnv {
+		return nil, nil, domain.NewError(
+			domain.ErrStorageUnavailable,
+			"AGENDA_CONTENT_KEY and AGENDA_EPOCH_KEY must both be provided together when overriding local keyring",
+		)
+	}
+	if hasContentEnv && hasEpochEnv {
+		contentKey, err := decode32ByteHexKey("AGENDA_CONTENT_KEY", envContentHex)
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-	if strings.TrimSpace(envEpochHex) != "" {
-		epochKey, err = decode32ByteHexKey("AGENDA_EPOCH_KEY", envEpochHex)
+		epochKey, err := decode32ByteHexKey("AGENDA_EPOCH_KEY", envEpochHex)
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-	if len(contentKey) == 32 && len(epochKey) == 32 {
 		return contentKey, epochKey, nil
 	}
 
 	if isInMemoryDSN(dsn) {
-		if len(contentKey) == 0 {
-			if contentKey, err = generate32RandomBytes(); err != nil {
-				return nil, nil, err
-			}
+		contentKey, err := generate32RandomBytes()
+		if err != nil {
+			return nil, nil, err
 		}
-		if len(epochKey) == 0 {
-			if epochKey, err = generate32RandomBytes(); err != nil {
-				return nil, nil, err
-			}
+		epochKey, err := generate32RandomBytes()
+		if err != nil {
+			return nil, nil, err
 		}
 		return contentKey, epochKey, nil
 	}
@@ -114,17 +133,13 @@ func ResolveOrCreateLocalKeyring(dsn, envContentHex, envEpochHex string) ([]byte
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return nil, nil, domain.NewError(domain.ErrStorageUnavailable, "corrupted local keyring JSON")
 		}
-		if len(contentKey) == 0 {
-			contentKey, err = decode32ByteHexKey("content_key_hex", parsed.ContentKeyHex)
-			if err != nil {
-				return nil, nil, err
-			}
+		contentKey, err := decode32ByteHexKey("content_key_hex", parsed.ContentKeyHex)
+		if err != nil {
+			return nil, nil, err
 		}
-		if len(epochKey) == 0 {
-			epochKey, err = decode32ByteHexKey("epoch_key_hex", parsed.EpochKeyHex)
-			if err != nil {
-				return nil, nil, err
-			}
+		epochKey, err := decode32ByteHexKey("epoch_key_hex", parsed.EpochKeyHex)
+		if err != nil {
+			return nil, nil, err
 		}
 		return contentKey, epochKey, nil
 	}
@@ -132,15 +147,13 @@ func ResolveOrCreateLocalKeyring(dsn, envContentHex, envEpochHex string) ([]byte
 		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, statErr.Error())
 	}
 
-	if len(contentKey) == 0 {
-		if contentKey, err = generate32RandomBytes(); err != nil {
-			return nil, nil, err
-		}
+	contentKey, err := generate32RandomBytes()
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(epochKey) == 0 {
-		if epochKey, err = generate32RandomBytes(); err != nil {
-			return nil, nil, err
-		}
+	epochKey, err := generate32RandomBytes()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	payload, err := json.MarshalIndent(localKeyringFile{
@@ -152,29 +165,37 @@ func ResolveOrCreateLocalKeyring(dsn, envContentHex, envEpochHex string) ([]byte
 		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, "failed to encode local keyring")
 	}
 
-	if dir := filepath.Dir(keyPath); dir != "" && dir != "." {
+	if err := WriteOwnerOnlyFileAtomic(keyPath, append(payload, '\n')); err != nil {
+		return nil, nil, err
+	}
+	return contentKey, epochKey, nil
+}
+
+// WriteOwnerOnlyFileAtomic writes data to targetPath atomically with strict 0600 owner-only permissions.
+func WriteOwnerOnlyFileAtomic(targetPath string, data []byte) error {
+	if dir := filepath.Dir(targetPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, nil, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+			return domain.NewError(domain.ErrStorageUnavailable, err.Error())
 		}
 	}
-	tmpPath := keyPath + ".tmp"
+	tmpPath := targetPath + ".tmp"
 	f, openErr := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if openErr != nil {
-		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, openErr.Error())
+		return domain.NewError(domain.ErrStorageUnavailable, openErr.Error())
 	}
-	_, writeErr := f.Write(append(payload, '\n'))
+	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
-		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, "failed to persist local keyring")
+		return domain.NewError(domain.ErrStorageUnavailable, "failed to persist owner-only file")
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil && runtime.GOOS != "windows" {
 		_ = os.Remove(tmpPath)
-		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+		return domain.NewError(domain.ErrStorageUnavailable, err.Error())
 	}
-	if err := os.Rename(tmpPath, keyPath); err != nil {
+	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return nil, nil, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+		return domain.NewError(domain.ErrStorageUnavailable, err.Error())
 	}
-	return contentKey, epochKey, nil
+	return nil
 }

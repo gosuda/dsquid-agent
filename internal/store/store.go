@@ -213,20 +213,27 @@ func (s *Store) SetAIStatus(status string) {
 	s.aiStatus = status
 }
 
-// RetireEpoch closes an execution epoch durably in SQLite so stale offline queues
-// or restored backups from that epoch remain rejected with epoch_retired across restarts
-// (API-008, DOM-014, PRV-012).
+// RetireEpoch closes an execution epoch durably in SQLite before updating in-memory
+// state so stale offline queues or restored backups from that epoch remain rejected
+// with epoch_retired across restarts (API-008, DOM-014, PRV-012).
 func (s *Store) RetireEpoch(oldEpoch int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.retired[oldEpoch] = true
-	if s.activeEpoch <= oldEpoch {
-		s.activeEpoch = oldEpoch + 1
+	nextActive := s.activeEpoch
+	if nextActive <= oldEpoch {
+		nextActive = oldEpoch + 1
 	}
-	_, _ = s.db.Exec(`
+	if _, err := s.db.Exec(`
 		INSERT INTO store_meta (key, int_val) VALUES ('active_epoch', ?)
 		ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val
-	`, s.activeEpoch)
+	`, nextActive); err != nil {
+		return s.activeEpoch
+	}
+	for ep := int64(1); ep < nextActive; ep++ {
+		s.retired[ep] = true
+	}
+	s.retired[oldEpoch] = true
+	s.activeEpoch = nextActive
 	return s.activeEpoch
 }
 
@@ -308,20 +315,28 @@ func (s *Store) reloadPersistentState() error {
 	for metaRows.Next() {
 		var k string
 		var v int64
-		if err := metaRows.Scan(&k, &v); err == nil {
-			switch k {
-			case "active_epoch":
-				if v > s.activeEpoch {
-					s.activeEpoch = v
-				}
-			case "erasure_generation":
-				if v > s.erasureGen {
-					s.erasureGen = v
-				}
+		if scanErr := metaRows.Scan(&k, &v); scanErr != nil {
+			_ = metaRows.Close()
+			return domain.NewError(domain.ErrStorageUnavailable, scanErr.Error())
+		}
+		switch k {
+		case "active_epoch":
+			if v > s.activeEpoch {
+				s.activeEpoch = v
+			}
+		case "erasure_generation":
+			if v > s.erasureGen {
+				s.erasureGen = v
 			}
 		}
 	}
-	_ = metaRows.Close()
+	if rowErr := metaRows.Err(); rowErr != nil {
+		_ = metaRows.Close()
+		return domain.NewError(domain.ErrStorageUnavailable, rowErr.Error())
+	}
+	if closeErr := metaRows.Close(); closeErr != nil {
+		return domain.NewError(domain.ErrStorageUnavailable, closeErr.Error())
+	}
 
 	for ep := int64(1); ep < s.activeEpoch; ep++ {
 		s.retired[ep] = true
@@ -335,12 +350,16 @@ func (s *Store) reloadPersistentState() error {
 	for fenceRows.Next() {
 		var targetKey string
 		var gen int64
-		if err := fenceRows.Scan(&targetKey, &gen); err == nil {
-			s.erasedTargets[targetKey] = gen
-			if gen > s.erasureGen {
-				s.erasureGen = gen
-			}
+		if scanErr := fenceRows.Scan(&targetKey, &gen); scanErr != nil {
+			return domain.NewError(domain.ErrStorageUnavailable, scanErr.Error())
 		}
+		s.erasedTargets[targetKey] = gen
+		if gen > s.erasureGen {
+			s.erasureGen = gen
+		}
+	}
+	if rowErr := fenceRows.Err(); rowErr != nil {
+		return domain.NewError(domain.ErrStorageUnavailable, rowErr.Error())
 	}
 	return nil
 }

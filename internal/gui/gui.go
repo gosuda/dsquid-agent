@@ -380,11 +380,16 @@ func (ui *UI) startTaskWithoutTimer(tk domain.Task) {
 func (ui *UI) submitCheckpoint() {
 	step := strings.TrimSpace(ui.checkpointEditor.Text())
 	if step == "" {
-		step = "Reopen first checklist item without pressure"
+		ui.statusText = "Checkpoint not saved: enter one concrete next step before saving."
+		return
 	}
 	targetID := ""
 	targetTitle := "Today workspace"
-	if len(ui.snap.Tasks) > 0 {
+	vt := ui.visibleTasks()
+	if len(vt) > 0 {
+		targetID = vt[0].ID
+		targetTitle = vt[0].Title
+	} else if len(ui.snap.Tasks) > 0 {
 		targetID = ui.snap.Tasks[0].ID
 		targetTitle = ui.snap.Tasks[0].Title
 	}

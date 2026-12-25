@@ -33,7 +33,7 @@ func main() {
 	}
 
 	if *seed {
-		if snap, err := st.Snapshot(); err == nil && len(snap.Tasks) == 0 && len(snap.Events) == 0 {
+		if fresh, err := st.IsFreshEmptyWorkspace(); err == nil && fresh {
 			st.SeedSyntheticDemo()
 		}
 	}

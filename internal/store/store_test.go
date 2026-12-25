@@ -175,13 +175,28 @@ func TestSQLiteRestartPreservesVaultKeyringErasureFencesAndRetiredEpochs(t *test
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "agenda-persistent.sqlite")
 
-	ck1, ek1, err := ResolveOrCreateLocalKeyring(dbPath, "", "")
+	// Partial env override MUST fail closed without writing env secret to disk (PRV-008)
+	partialKey := strings.Repeat("a", 64)
+	if _, _, err := ResolveOrCreateLocalKeyring(dbPath, partialKey, ""); domain.CodeOf(err) != domain.ErrStorageUnavailable {
+		t.Fatalf("expected partial env keyring override rejected, got %v", err)
+	}
+	if _, statErr := os.Stat(dbPath + ".keys"); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no keyring file written on partial env rejection, got statErr=%v", statErr)
+	}
+
+	// Verify file:// URI DSN normalization
+	uriDSN := "file://" + dbPath + "?_pragma=busy_timeout(5000)"
+	ck1, ek1, err := ResolveOrCreateLocalKeyring(uriDSN, "", "")
 	if err != nil {
-		t.Fatalf("create keyring: %v", err)
+		t.Fatalf("create keyring via file:// DSN: %v", err)
 	}
 	st1, err := Open(dbPath, ck1, ek1, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open persistent store 1: %v", err)
+	}
+
+	if fresh, err := st1.IsFreshEmptyWorkspace(); err != nil || !fresh {
+		t.Fatalf("expected brand-new vault IsFreshEmptyWorkspace=true, got fresh=%v err=%v", fresh, err)
 	}
 
 	auth1 := protocol.AuthContext{
@@ -232,6 +247,10 @@ func TestSQLiteRestartPreservesVaultKeyringErasureFencesAndRetiredEpochs(t *test
 		t.Fatalf("reopen persistent store 2: %v", err)
 	}
 	defer st2.Close()
+
+	if fresh, err := st2.IsFreshEmptyWorkspace(); err != nil || fresh {
+		t.Fatalf("expected non-fresh workspace after restart/erasure, got fresh=%v err=%v", fresh, err)
+	}
 
 	if st2.ActiveEpoch() != epochBeforeClose || st2.ErasureGeneration() != genBeforeClose {
 		t.Fatalf("expected epoch=%d gen=%d after restart, got epoch=%d gen=%d",

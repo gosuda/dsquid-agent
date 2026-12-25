@@ -126,7 +126,27 @@ func loadAllOfKindTx[T any](s *Store, tx *sql.Tx, kind string) ([]T, error) {
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+// IsFreshEmptyWorkspace reports whether the vault has zero aggregate rows
+// (including tombstones), zero erasure fences, and remains at initial epoch/generation 1.
+// Used by CLI/TUI/GUI entrypoints so synthetic demo seeding runs strictly on a
+// brand-new empty vault and never re-runs after user deletions or scoped erasures.
+func (s *Store) IsFreshEmptyWorkspace() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeEpoch > 1 || s.erasureGen > 1 || len(s.erasedTargets) > 0 {
+		return false, nil
+	}
+	var aggCount, fenceCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM aggregates`).Scan(&aggCount); err != nil {
+		return false, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM erasure_fences`).Scan(&fenceCount); err != nil {
+		return false, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+	return aggCount == 0 && fenceCount == 0, nil
 }
 
 // Snapshot reads a consistent decrypted view of all canonical and local device state.
