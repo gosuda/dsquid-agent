@@ -58,14 +58,19 @@ func main() {
 		log.Fatal(err)
 	}
 
-	st, err := store.Open(*dsn, nil, nil, "linux-host", nil)
+	contentKey, epochKey, err := store.ResolveOrCreateLocalKeyring(*dsn, os.Getenv("AGENDA_CONTENT_KEY"), os.Getenv("AGENDA_EPOCH_KEY"))
+	if err != nil {
+		log.Fatalf("resolve keyring: %v", err)
+	}
+
+	st, err := store.Open(*dsn, contentKey, epochKey, "linux-host", nil)
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
 
 	if *seed {
-		if snap, err := st.Snapshot(); err == nil && len(snap.Tasks) == 0 {
+		if snap, err := st.Snapshot(); err == nil && len(snap.Tasks) == 0 && len(snap.Events) == 0 {
 			st.SeedSyntheticDemo()
 		}
 	}

@@ -7,15 +7,15 @@ research and write while retaining control of their time and attention.
 This repository contains **normative specifications, specification checks, and
 the full Go + WASI Preview1 Plugin Host + TUI + Native Gio GUI +
 React/Vite/Park UI Web implementation** covering the manual core, local
-encrypted persistence, derived human schedule timeline, `Q1` iCalendar (`.ics`)
-migration and portable exit archives, `M1` 7-day authenticated companion
-reminder bundles, Mindful voluntary focus and `Pause & Ground` boundaries, `G1`
-bounded public research-to-brief synthesis, `I1`/`I2` generation-staged calendar
-reconciliation, `X1` `wazero` WASI preview1 guest containment, and restricted
-`agentPolicyV1` protocol adapter contracts. Physical Android hardware execution,
-live third-party Google OAuth network credentials, and longitudinal human
-co-design studies remain separate gated release steps
-([verification](docs/verification.md)).
+encrypted persistence across process restarts, derived human schedule timeline,
+`Q1` iCalendar (`.ics`) migration and portable exit archives, `M1` 7-day
+authenticated companion reminder bundles, Mindful voluntary focus and `Pause &
+Ground` boundaries, `G1` bounded public research-to-brief synthesis, `I1`/`I2`
+generation-staged calendar reconciliation, `X1` `wazero` WASI preview1 guest
+containment, and restricted `agentPolicyV1` protocol adapter contracts.
+Physical Android hardware execution, live third-party Google OAuth network
+credentials, and longitudinal human co-design studies remain separate gated
+release steps ([verification](docs/verification.md)).
 
 ## Philosophy
 
@@ -30,16 +30,19 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
 
 ## Implemented surfaces and architecture
 
-- **Go domain, encrypted SQLite store, and privacy boundaries** (`internal/domain`, `internal/protocol`, `internal/store`):
+- **Go domain, encrypted SQLite store, durable keyring, and privacy boundaries** (`internal/domain`, `internal/protocol`, `internal/store`):
   Closed version-1 command envelopes, RFC 8785 JCS canonicalization with
   HMAC-SHA-256 keyed replay digests, AES-256-GCM authenticated payload
-  encryption before SQLite/WAL writes, fail-closed locked-vault guards
-  (`PRV-008`), unlocked in-memory task search without plaintext search indexes
-  (`PRV-007`), 10-class storage inventory (`PRV-001`), multi-phase scoped
-  erasure preserving independent Library artifacts with `source_changed` markers
-  (`PROD-001`, `PRV-004`, `PRV-014`), watermarked encrypted backups (`PRV-017`),
-  7-day content-free local diagnostics (`PRV-009`, `PRV-013`), and recurring
-  task series materialization (`DOM-005`).
+  encryption before SQLite/WAL writes, owner-only (`0600`) local keyring
+  persistence (`<db>.keys` or `AGENDA_CONTENT_KEY` / `AGENDA_EPOCH_KEY`) with
+  durable reload of retired epochs and erasure fences across restarts,
+  fail-closed locked-vault guards (`PRV-008`), unlocked in-memory task search
+  without plaintext search indexes (`PRV-007`), 10-class storage inventory
+  (`PRV-001`), multi-phase scoped erasure preserving independent Library
+  artifacts with `source_changed` markers (`PROD-001`, `PRV-004`, `PRV-014`),
+  watermarked encrypted backups (`PRV-017`), 7-day content-free local
+  diagnostics (`PRV-009`, `PRV-013`), and recurring task series
+  materialization (`DOM-005`).
 - **Human schedule, iCalendar migration, paired bundles, and voluntary Mindful support** (`internal/calendar`, `internal/schedule`, `internal/planning`, `internal/focus`, `internal/support`, `internal/notify`):
   Tagged civil/instant/zoned/floating time kinds with DST gap/fold disambiguation
   (`CAL-003`), unified human timeline derivation keeping open hours debt-free
@@ -58,35 +61,41 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   `agentPolicyV1` capability negotiation, empty-tool execution ceiling,
   `PROD-018` requested-involvement modes (`hint`, `critique`,
   `guided_practice`, `finished_artifact`), `G1` public HTTPS research broker
-  with SSRF private-network blocking, prompt-injection neutralization, and
-  non-fabricated unavailable-source reporting (`PROD-014`, `DAL-008`),
-  generation-staged Google Calendar full refresh with 404/403 anti-deletion
-  guards (`CAL-015`) and zero-reason decline RSVP (`PRV-006`), `wazero`-backed
-  WASI preview1 sandboxed proposal plugins (`PLG-001`, `PLG-004`, `PLG-007`,
-  `PLG-010`), and authenticated local HTTP routes (`/api/v1/capabilities`,
-  `/api/v1/snapshot`, `/api/v1/schedule/timeline`, `/api/v1/commands`,
-  `/api/v1/assist`, `/api/v1/research`, `/api/v1/schedule/import-preview`,
-  `/api/v1/schedule/import-commit`, `/api/v1/schedule/import-undo`,
-  `/api/v1/schedule/export.ics`, `/api/v1/archive/export`, `/api/v1/erasure`,
-  `/api/v1/backups/export`, `/api/v1/bundles/issue`, `/api/v1/plugins`,
-  `/api/v1/plugins/invoke`, and `/api/v1/diagnostics`).
+  with SSRF private-network/CGNAT/IPv4-mapped-IPv6 blocking, prompt-injection
+  neutralization, and non-fabricated unavailable-source reporting (`PROD-014`,
+  `DAL-008`), generation-staged Google Calendar full refresh with 404/403
+  anti-deletion guards (`CAL-015`) and zero-reason decline RSVP (`PRV-006`),
+  `wazero`-backed WASI preview1 sandboxed proposal plugins (`PLG-001`,
+  `PLG-004`, `PLG-007`, `PLG-010`), and authenticated local HTTP routes
+  (`/api/v1/capabilities`, `/api/v1/snapshot`, `/api/v1/schedule/timeline`,
+  `/api/v1/commands`, `/api/v1/assist`, `/api/v1/research`,
+  `/api/v1/schedule/import-preview`, `/api/v1/schedule/import-commit`,
+  `/api/v1/schedule/import-undo`, `/api/v1/schedule/export.ics`,
+  `/api/v1/archive/export`, `/api/v1/erasure`, `/api/v1/backups/export`,
+  `/api/v1/bundles/issue`, `/api/v1/plugins`, `/api/v1/plugins/invoke`, and
+  `/api/v1/diagnostics`).
 - **Three accessible client surfaces** (`internal/tui`, `internal/gui`, `web/`):
   - **TUI** (`cmd/agenda-tui`): Zero-idle-FPS Bubble Tea v2 + Lipgloss v2
     terminal interface with invariant 4-surface navigation (`UX-001`), unlocked
-    in-memory task filter (`/`), `Pause & Ground` (`z`), sandboxed WASI preview1
-    pacing proposals (`w`), compatibility/bundle/erasure inspector (`b`/`E`),
-    and `.ics` import/export rehearsal (`p`/`e`).
+    in-memory task filter (`/`), resumption checkpoints (`C`), `Pause & Ground`
+    (`z`), `G1` public research synthesis (`R`), sandboxed WASI preview1 pacing
+    proposals (`w`), compatibility/bundle/erasure inspector (`b`/`E`), and
+    `.ics` import/export rehearsal (`p`/`e`).
   - **Native desktop GUI** (`cmd/agenda-gui`): Immediate-mode Gio UI
     (`gioui.org`) desktop window with `>= 44dp` pointer targets (`UX-014`),
-    bordered matte surface cards, `Pause & Ground`, live WASI pacing plugin
-    execution, 7-day Android bundle issuance, scoped erasure, and headless frame
-    verification across light and dark modes (`UX-013`).
+    unlocked in-memory task filtering, non-timer task `Start`, resumption
+    checkpoints, `Pause & Ground`, `G1` public research synthesis, live WASI
+    pacing plugin execution, 7-day Android bundle issuance, scoped erasure, and
+    headless frame verification across light and dark modes (`UX-013`).
   - **Web client** (`web/`, served by `cmd/agenda`): React + Vite + Park UI +
-    Valibot wire validation with WCAG 2.2 AA contrast, zero automatic motion,
-    roving-focus WAI-ARIA tabs and modal dialogs, Mindful *Why now* check-ins,
-    `G1` research-to-brief builder, `X1` WASI pacing proposals, zero-reason
-    attendee RSVP, `.ics` import/export privacy checks, and multi-phase scoped
-    erasure receipts.
+    Valibot wire validation with WCAG 2.2 AA contrast, Forced Colors high
+    contrast and responsive table reflow containers, zero automatic motion,
+    roving-focus WAI-ARIA tabs and modal dialogs, live Bearer-authenticated Go
+    host pairing (`AgendaHostClient`) with automatic offline standalone core
+    fallback, resumption checkpoints, Mindful *Why now* check-ins, `G1`
+    research-to-brief builder, `X1` WASI pacing proposals, zero-reason attendee
+    RSVP, `.ics` import/export privacy checks, and multi-phase scoped erasure
+    receipts.
 
 ## Run and verify
 
@@ -113,13 +122,14 @@ uv run ruff format --check .
 uv run pyright
 ```
 
-Go core, WASI plugin host, TUI, and native Gio GUI:
+Go core, WASI plugin host, TUI, and native Gio GUI (pass `-db agenda.sqlite` on
+any surface to share the encrypted store via `agenda.sqlite.keys`):
 
 ```sh
 go test -race ./...
-go run ./cmd/agenda-tui
-go run ./cmd/agenda-gui
-go run ./cmd/agenda -addr 127.0.0.1:8480
+go run ./cmd/agenda-tui -db agenda.sqlite
+go run ./cmd/agenda-gui -db agenda.sqlite
+AGENDA_OWNER_TOKEN="$(openssl rand -hex 32)" go run ./cmd/agenda -addr 127.0.0.1:8480 -db agenda.sqlite
 ```
 
 Web client:

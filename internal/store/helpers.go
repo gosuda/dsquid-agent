@@ -106,7 +106,9 @@ func (s *Store) loadDependencyGraphTx(tx *sql.Tx) (map[string][]string, error) {
 }
 
 func loadAllOfKindTx[T any](s *Store, tx *sql.Tx, kind string) ([]T, error) {
-	rows, err := tx.Query(`SELECT id, ciphertext FROM aggregates WHERE kind = ? AND tombstoned = 0 ORDER BY updated_at ASC`, kind)
+	// Order by rowid ASC so in-place updates (ON CONFLICT DO UPDATE) never jump rows
+	// visually across second boundaries, preserving spatial predictability (UX-001).
+	rows, err := tx.Query(`SELECT id, ciphertext FROM aggregates WHERE kind = ? AND tombstoned = 0 ORDER BY rowid ASC`, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +187,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		latestProp = &p
 	}
 
-	outboxRows, err := tx.Query(`SELECT id, aggregate_id, kind, state, created_at FROM outbox_effects ORDER BY created_at DESC LIMIT 20`)
+	outboxRows, err := tx.Query(`SELECT id, aggregate_id, kind, state, created_at FROM outbox_effects ORDER BY rowid DESC LIMIT 20`)
 	if err != nil {
 		return Snapshot{}, err
 	}

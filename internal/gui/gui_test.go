@@ -12,7 +12,7 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/theme"
 )
 
-func TestGioHeadlessFrameLayoutWASIAndBoundariesAcrossModes(t *testing.T) {
+func TestGioHeadlessFrameLayoutSearchStartCheckpointResearchWASIAndBoundaries(t *testing.T) {
 	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -21,14 +21,43 @@ func TestGioHeadlessFrameLayoutWASIAndBoundariesAcrossModes(t *testing.T) {
 	st.SeedSyntheticDemo()
 
 	ui := NewUI(st, nil, theme.ModeLight)
+
+	// DOM-004: Starting a task updates task state to active WITHOUT starting any Mindful focus timer!
+	ui.startTaskWithoutTimer(ui.snap.Tasks[0])
+	if ui.snap.Tasks[0].State != "active" || ui.snap.ActiveFocus != nil {
+		t.Fatalf("expected task active with nil ActiveFocus, got task=%s focus=%+v", ui.snap.Tasks[0].State, ui.snap.ActiveFocus)
+	}
+
+	// PROD-004 / PRV-007: Unlocked in-memory task filter
+	ui.searchEditor.SetText("iCalendar")
+	if matched := ui.visibleTasks(); len(matched) != 1 {
+		t.Fatalf("expected 1 task matching 'iCalendar', got %d", len(matched))
+	}
+	ui.searchEditor.SetText("")
+
+	// PROD-009: Resumption checkpoint breadcrumb
+	initialCP := len(ui.snap.Checkpoints)
+	ui.checkpointEditor.SetText("Verify keyboard tab ring on List table")
+	ui.submitCheckpoint()
+	if len(ui.snap.Checkpoints) != initialCP+1 {
+		t.Fatalf("expected checkpoint saved, got %d", len(ui.snap.Checkpoints))
+	}
+
+	// G1 Bounded Public Web Research-to-Brief synthesis
+	ui.runBoundedResearchPreview()
+	if !strings.Contains(ui.researchSummary, "Verified citations: 1") {
+		t.Fatalf("expected G1 research summary with 1 verified citation, got %q", ui.researchSummary)
+	}
+
 	ui.runBusyExportPreview()
 	if !strings.Contains(ui.exportSummary, "Live secrets included: false") {
 		t.Fatalf("expected sanitized busy export summary, got %q", ui.exportSummary)
 	}
 
+	// WASI pacing proposal works even after task[0] revision advanced (1 -> 2) and preserves plugin diagnostics!
 	ui.runWASIPacingProposal()
-	if !strings.Contains(ui.wasiSummary, "WASI preview1 gentle pacing proposal") {
-		t.Fatalf("expected WASI pacing summary, got %q", ui.wasiSummary)
+	if !strings.Contains(ui.wasiSummary, "WASI preview1 gentle pacing proposal") || len(ui.pluginHost.Diagnostics()) == 0 {
+		t.Fatalf("expected WASI pacing summary & diagnostics after task revision advance, got %q", ui.wasiSummary)
 	}
 
 	ui.runBundleIssuePreview()

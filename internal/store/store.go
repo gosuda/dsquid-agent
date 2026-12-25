@@ -152,7 +152,8 @@ type Store struct {
 	aiStatus      string
 }
 
-// Open initializes or opens a SQLite store (pass ":memory:" for ephemeral/test runs).
+// Open initializes or opens a SQLite store (pass ":memory:" for ephemeral/test runs)
+// and reloads durable owner-epoch watermarks and erasure fences from SQLite.
 func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focus.MonotonicClock) (*Store, error) {
 	if len(contentKey) == 0 {
 		contentKey = make([]byte, 32)
@@ -189,6 +190,10 @@ func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focu
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.reloadPersistentState(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -208,8 +213,9 @@ func (s *Store) SetAIStatus(status string) {
 	s.aiStatus = status
 }
 
-// RetireEpoch closes an execution epoch so stale offline queues or restored backups
-// from that epoch are rejected with epoch_retired (API-008, DOM-014, PRV-012).
+// RetireEpoch closes an execution epoch durably in SQLite so stale offline queues
+// or restored backups from that epoch remain rejected with epoch_retired across restarts
+// (API-008, DOM-014, PRV-012).
 func (s *Store) RetireEpoch(oldEpoch int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -217,6 +223,10 @@ func (s *Store) RetireEpoch(oldEpoch int64) int64 {
 	if s.activeEpoch <= oldEpoch {
 		s.activeEpoch = oldEpoch + 1
 	}
+	_, _ = s.db.Exec(`
+		INSERT INTO store_meta (key, int_val) VALUES ('active_epoch', ?)
+		ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val
+	`, s.activeEpoch)
 	return s.activeEpoch
 }
 
@@ -224,6 +234,11 @@ func (s *Store) migrate() error {
 	schema := `
 	PRAGMA journal_mode = WAL;
 	PRAGMA foreign_keys = ON;
+
+	CREATE TABLE IF NOT EXISTS store_meta (
+		key TEXT NOT NULL PRIMARY KEY,
+		int_val INTEGER NOT NULL
+	);
 
 	CREATE TABLE IF NOT EXISTS aggregates (
 		kind TEXT NOT NULL,
@@ -283,6 +298,51 @@ func (s *Store) migrate() error {
 	`
 	_, err := s.db.Exec(schema)
 	return err
+}
+
+func (s *Store) reloadPersistentState() error {
+	metaRows, err := s.db.Query(`SELECT key, int_val FROM store_meta`)
+	if err != nil {
+		return domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+	for metaRows.Next() {
+		var k string
+		var v int64
+		if err := metaRows.Scan(&k, &v); err == nil {
+			switch k {
+			case "active_epoch":
+				if v > s.activeEpoch {
+					s.activeEpoch = v
+				}
+			case "erasure_generation":
+				if v > s.erasureGen {
+					s.erasureGen = v
+				}
+			}
+		}
+	}
+	_ = metaRows.Close()
+
+	for ep := int64(1); ep < s.activeEpoch; ep++ {
+		s.retired[ep] = true
+	}
+
+	fenceRows, err := s.db.Query(`SELECT target_key, generation FROM erasure_fences`)
+	if err != nil {
+		return domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+	defer fenceRows.Close()
+	for fenceRows.Next() {
+		var targetKey string
+		var gen int64
+		if err := fenceRows.Scan(&targetKey, &gen); err == nil {
+			s.erasedTargets[targetKey] = gen
+			if gen > s.erasureGen {
+				s.erasureGen = gen
+			}
+		}
+	}
+	return nil
 }
 
 // Dispatch processes a raw version-1 JSON command envelope strictly following
