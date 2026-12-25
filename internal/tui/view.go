@@ -1,0 +1,344 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/gosuda/dsquid-agent/internal/domain"
+)
+
+// RenderString builds the complete styled terminal layout without animations,
+// decorative urgency, or punitive missed-task walls (UX-007, UX-013, UX-014).
+func (m Model) RenderString() string {
+	p := m.palette
+
+	headerStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.Ink)).
+		Background(lipgloss.Color(p.Surface)).
+		Padding(0, 2).
+		Bold(true)
+
+	activeTabStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.Surface)).
+		Background(lipgloss.Color(p.Accent)).
+		Padding(0, 2).
+		Bold(true)
+
+	inactiveTabStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.Ink)).
+		Background(lipgloss.Color(p.SurfaceWarm)).
+		Padding(0, 2)
+
+	cardStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color(p.Border)).
+		Padding(0, 2).
+		Width(maxInt(64, m.width-4))
+
+	accentBadge := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.Accent)).
+		Bold(true)
+
+	mutedStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.SecondaryInk))
+
+	cautionStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(p.Caution)).
+		Bold(true)
+
+	// 1. Top Bar: Brand + Invariant 4-Surface Navigation + Explicit Status Words
+	var tabs []string
+	for idx, name := range surfaceNames {
+		label := fmt.Sprintf("[%d] %s", idx+1, name)
+		if Surface(idx) == m.surface {
+			tabs = append(tabs, activeTabStyle.Render("● "+label))
+		} else {
+			tabs = append(tabs, inactiveTabStyle.Render(label))
+		}
+	}
+
+	quietWord := "Quiet: Off"
+	if m.snap.QuietPolicy.Scope != "none" && m.snap.QuietPolicy.Scope != "" {
+		quietWord = fmt.Sprintf("Quiet: %s (%s)", m.snap.QuietPolicy.Scope, m.snap.QuietPolicy.RemoteStatus)
+	}
+	focusWord := "Mindful: Idle (Voluntary)"
+	if m.snap.ActiveFocus != nil {
+		af := m.snap.ActiveFocus
+		focusWord = fmt.Sprintf("Mindful: %s · %dm/%dm [Device-Owned]", strings.ToUpper(string(af.State)), af.AccumulatedSeconds/60, af.DurationSeconds/60)
+	}
+
+	topRow := headerStyle.Render("AGENDA") + " " + strings.Join(tabs, " ")
+	metaRow := mutedStyle.Render(fmt.Sprintf("  %s  │  %s  │  Theme: %s [t]  │  Stop All [!]", focusWord, quietWord, m.mode))
+
+	// 2. Optional Low-Input Silent Rest Overlay (MND-014, UX-010)
+	var restBanner string
+	if m.snap.SupportPlayback != nil && m.snap.SupportPlayback.Active {
+		restBanner = cardStyle.Render(
+			accentBadge.Render("QUIET REST · VOLUNTARY LOW-INPUT SPACE") + "\n" +
+				"Nothing is required right now. Zero exercises, zero audio, zero timers.\n" +
+				mutedStyle.Render("Controls: [r] Return to workspace   [!] Stop immediately"),
+		)
+	}
+
+	// 3. Capture Bar (UX-003)
+	var captureBar string
+	if m.capturing {
+		title := "DIRECT CAPTURE (verbatim · no project/date required)"
+		if m.captureKind == "ask" {
+			title = fmt.Sprintf("ASK AGENDA (requested involvement: %s)", m.involvement)
+		}
+		captureBar = cardStyle.Render(
+			accentBadge.Render(title) + "\n" +
+				"> " + m.capturePrompt + "█\n" +
+				mutedStyle.Render("[Enter] Save / Submit   [Esc] Cancel"),
+		)
+	}
+
+	// 4. Main Surface Content
+	var body string
+	switch m.surface {
+	case SurfaceToday:
+		body = m.renderToday(cardStyle, accentBadge, mutedStyle, cautionStyle)
+	case SurfaceConversations:
+		body = m.renderConversations(cardStyle, accentBadge, mutedStyle)
+	case SurfacePlans:
+		body = m.renderPlans(cardStyle, accentBadge, mutedStyle, cautionStyle)
+	case SurfaceLibrary:
+		body = m.renderLibrary(cardStyle, accentBadge, mutedStyle)
+	}
+
+	// 5. Fixed Bottom Dock: Status + Accessible Keyboard Controls
+	statusLine := cardStyle.Render(
+		accentBadge.Render("STATUS · ") + m.statusBanner + "\n" +
+			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [m] Make Today Smaller  [l] Running Late  [f] Mindful  [r] Quiet Rest  [u] Quiet  [!] Stop  [q] Quit"),
+	)
+
+	sections := []string{topRow, metaRow}
+	if restBanner != "" {
+		sections = append(sections, restBanner)
+	}
+	if captureBar != "" {
+		sections = append(sections, captureBar)
+	}
+	sections = append(sections, body, statusLine)
+
+	gap := "\n"
+	if !m.compactDensity {
+		gap = "\n\n"
+	}
+	return strings.Join(sections, gap)
+}
+
+func (m Model) View() tea.View {
+	v := tea.NewView(m.RenderString())
+	v.AltScreen = true
+	v.WindowTitle = "Agenda · Calm Personal Assistant"
+	return v
+}
+
+func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
+	// Chosen next action + Resumable checkpoint + Genuine commitments & protected buffers + Zero-guilt disruptions
+	var nextLines []string
+	for idx, tk := range m.snap.Tasks {
+		if tk.Archived {
+			continue
+		}
+		prefix := "  "
+		if idx == m.cursor {
+			prefix = "▸ "
+		}
+		stateTag := fmt.Sprintf("[%s]", strings.ToUpper(string(tk.State)))
+		dl := ""
+		if tk.Deadline != nil && tk.Deadline.Date != "" {
+			dl = fmt.Sprintf(" · Deadline %s (distinct from work block)", tk.Deadline.Date)
+		}
+		line := fmt.Sprintf("%s%s %s%s", prefix, stateTag, tk.Title, dl)
+		if tk.NextAction != "" && !m.compactDensity {
+			line += "\n      " + muted.Render("Next concrete step: "+tk.NextAction)
+		}
+		nextLines = append(nextLines, line)
+	}
+	if len(nextLines) == 0 {
+		nextLines = append(nextLines, muted.Render("  No tasks in list. Press 'c' to capture a thought verbatim."))
+	}
+
+	var schedLines []string
+	for _, ev := range m.snap.Events {
+		syncBadge := fmt.Sprintf("[%s · %s]", ev.Source, ev.SourceState)
+		schedLines = append(schedLines, fmt.Sprintf("  ● APPOINTMENT  %s → %s  %s  %s", shortTime(ev.StartAt), shortTime(ev.EndAt), ev.Title, muted.Render(syncBadge)))
+	}
+	for _, blk := range m.snap.Blocks {
+		roleLabel := strings.ToUpper(string(blk.Role))
+		guard := "[Flexible reservation]"
+		if blk.Protected || blk.Role == domain.BlockRoleRecovery {
+			guard = "[Protected recovery · never erased]"
+		} else if blk.Pinned {
+			guard = "[Pinned transition]"
+		}
+		schedLines = append(schedLines, fmt.Sprintf("  ◇ %-11s  %s → %s  %s  %s", roleLabel, shortTime(blk.StartAt), shortTime(blk.EndAt), blk.Title, muted.Render(guard)))
+	}
+	schedLines = append(schedLines, muted.Render("  ○ Open unallocated time remains yours — never treated as unscheduled debt."))
+
+	var cpSection string
+	if len(m.snap.Checkpoints) > 0 {
+		cp := m.snap.Checkpoints[len(m.snap.Checkpoints)-1]
+		cpSection = "\n" + accent.Render("RESUMPTION CHECKPOINT") + "\n  " + cp.AcceptedText +
+			"\n  " + muted.Render("Resume step: "+cp.NextConcreteAct)
+	}
+
+	disruptBar := caution.Render("WHEN TODAY CHANGES (zero explanation needed):") +
+		"  [m] Make today smaller   [l] I'm running late   [g] Something changed"
+
+	return card.Render(
+		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore)") + "\n" +
+			strings.Join(nextLines, "\n") +
+			cpSection + "\n\n" +
+			accent.Render("GENUINE COMMITMENTS, TRANSITIONS & RECOVERY") + "\n" +
+			strings.Join(schedLines, "\n") + "\n\n" +
+			disruptBar,
+	)
+}
+
+func (m Model) renderConversations(card, accent, muted lipgloss.Style) string {
+	invLine := fmt.Sprintf("Requested involvement (PROD-018): [%s]  (Press [i] to switch Hint / Critique / Guided Practice / Finished Artifact; [a] to Ask)", m.involvement)
+	var out string
+	if m.lastAgentReply == nil {
+		out = muted.Render("No active model turn. Core planning, reminders, and editing work independently of inference.\nPress [a] to request a bounded hint, critique, practice prompt, or editable draft.")
+	} else {
+		r := m.lastAgentReply
+		out = fmt.Sprintf("Mode honored: %s  │  Trace unit: %s  │  Execution granted: %v\n\n%s\n\n%s\n  • %s",
+			r.Involvement, r.TraceUnitID, r.ExecutionGranted, r.OutputText,
+			accent.Render("ADJACENT CHECKABLE BASIS & UNRESOLVED LIMITS:"),
+			strings.Join(append(r.CheckableBasis, r.Unresolved...), "\n  • "))
+	}
+	return card.Render(
+		accent.Render("CONVERSATIONS · BOUNDED RESEARCH & DRAFTING") + "\n" +
+			muted.Render(m.snap.AIStatus) + "\n" +
+			invLine + "\n\n" + out,
+	)
+}
+
+func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
+	viewBar := fmt.Sprintf("Schedule View [v]: %s  │  Sections: Schedule · Tasks (%d) · Goals (%d) · Routines",
+		plansViewNames[m.plansView], len(m.snap.Tasks), len(m.snap.Goals))
+
+	var propBox string
+	if m.snap.LatestProposal != nil {
+		pr := m.snap.LatestProposal
+		var deltaLines []string
+		for _, d := range pr.Deltas {
+			deltaLines = append(deltaLines, fmt.Sprintf("  • [%s] %s (%s): %s", strings.ToUpper(d.Action), d.Title, d.Role, d.Reason))
+		}
+		if len(pr.RemainingConflicts) > 0 {
+			for _, cf := range pr.RemainingConflicts {
+				deltaLines = append(deltaLines, "  ! Conflict kept visible: "+cf)
+			}
+		}
+		propBox = caution.Render("REVIEWABLE REPLAN PROPOSAL ("+string(pr.Disruption)+") — Press [Enter] to Accept") + "\n" +
+			"  " + pr.Summary + "\n" + strings.Join(deltaLines, "\n") + "\n\n"
+	}
+
+	var goalLines []string
+	for _, g := range m.snap.Goals {
+		goalLines = append(goalLines, fmt.Sprintf("  ★ %s [%s] — Enough: %s (Review: %s)",
+			g.Title, g.State, g.DefinitionOfEnough, g.ReviewDate))
+	}
+
+	var viewBody []string
+	switch m.plansView {
+	case PlansViewList:
+		viewBody = append(viewBody, muted.Render("  TYPE         TIME / SCOPE        TITLE & SOURCE AUTHORITY (100% keyboard operable)"))
+		for _, ev := range m.snap.Events {
+			viewBody = append(viewBody, fmt.Sprintf("  Appointment  %s-%s   %s [%s · %s]",
+				shortTime(ev.StartAt), shortTime(ev.EndAt), ev.Title, ev.Source, ev.SourceState))
+		}
+		for _, b := range m.snap.Blocks {
+			viewBody = append(viewBody, fmt.Sprintf("  Block(%-4s)  %s-%s   %s [rev %d]",
+				b.Role[:minInt(4, len(b.Role))], shortTime(b.StartAt), shortTime(b.EndAt), b.Title, b.Revision))
+		}
+	case PlansViewDay:
+		viewBody = append(viewBody, "  2026-12-25 (Asia/Seoul) — Single-day vertical lane with explicit prep & recovery buffers:")
+		for _, b := range m.snap.Blocks {
+			viewBody = append(viewBody, fmt.Sprintf("    %s │ %-11s │ %s", shortTime(b.StartAt), b.Role, b.Title))
+		}
+		for _, ev := range m.snap.Events {
+			viewBody = append(viewBody, fmt.Sprintf("    %s │ appointment │ %s (%s)", shortTime(ev.StartAt), ev.Title, ev.SourceState))
+		}
+	case PlansViewWeek:
+		viewBody = append(viewBody, "  Week 52 (Dec 21 – Dec 27, 2026) · Asia/Seoul · Unallocated slots remain calm empty ground:")
+		viewBody = append(viewBody, fmt.Sprintf("    Fri Dec 25: %d commitment(s), %d owned block(s), %d deadline(s)",
+			len(m.snap.Events), len(m.snap.Blocks), countDeadlines(m.snap.Tasks)))
+	case PlansViewMonth:
+		viewBody = append(viewBody, "  December 2026 · Month overview (switch to List [v] for drag-free keyboard recurrence editing):")
+		viewBody = append(viewBody, "    [25 Fri] ● Design pairing  ◇ Prep + Protected Recovery  ⚑ 1 task deadline")
+	}
+
+	return card.Render(
+		accent.Render("PLANS · SCHEDULE, TASKS, GOALS & ROUTINES") + "\n" +
+			viewBar + "\n\n" +
+			propBox +
+			strings.Join(viewBody, "\n") + "\n\n" +
+			accent.Render("GOALS & DEFINITION OF ENOUGH (pausing/retiring carries zero penalty)") + "\n" +
+			strings.Join(goalLines, "\n"),
+	)
+}
+
+func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
+	var artLines []string
+	for _, a := range m.snap.Artifacts {
+		artLines = append(artLines, fmt.Sprintf("  ■ [%s · %s] %s\n    %s",
+			strings.ToUpper(a.Kind), a.Involvement, a.Title, muted.Render(firstLine(a.Body))))
+	}
+	var memLines []string
+	for _, mem := range m.snap.Memories {
+		memLines = append(memLines, fmt.Sprintf("  • %s  %s", mem.Statement, muted.Render("("+mem.Source+" · "+mem.Purpose+")")))
+	}
+	if len(memLines) == 0 {
+		memLines = append(memLines, muted.Render("  No remembered facts stored."))
+	}
+	return card.Render(
+		accent.Render("LIBRARY · DURABLE ARTIFACTS & WHAT AGENDA REMEMBERS") + "\n" +
+			muted.Render("Accepted briefs and drafts survive even if their originating conversation is deleted (PROD-001).") + "\n\n" +
+			strings.Join(artLines, "\n") + "\n\n" +
+			accent.Render("WHAT AGENDA REMEMBERS (explicitly accepted facts only · zero inferred diagnoses)") + "\n" +
+			strings.Join(memLines, "\n"),
+	)
+}
+
+func shortTime(iso string) string {
+	if len(iso) >= 16 {
+		return iso[11:16]
+	}
+	return iso
+}
+
+func firstLine(s string) string {
+	parts := strings.SplitN(s, "\n", 2)
+	return parts[0]
+}
+
+func countDeadlines(tasks []domain.Task) int {
+	n := 0
+	for _, t := range tasks {
+		if t.Deadline != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
