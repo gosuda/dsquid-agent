@@ -70,6 +70,9 @@ export const TimeBlockSchema = v.object({
 
 export type TimeBlockRecord = v.InferOutput<typeof TimeBlockSchema>;
 
+export const RSVPStateSchema = v.picklist(['needs_action', 'accepted', 'tentative', 'declined']);
+export type RSVPState = v.InferOutput<typeof RSVPStateSchema>;
+
 export const CalendarEventSchema = v.object({
   id: v.string(),
   revision: v.number(),
@@ -85,6 +88,7 @@ export const CalendarEventSchema = v.object({
   organizer_self: v.boolean(),
   source: v.string(),
   source_state: v.string(),
+  rsvp_status: v.optional(RSVPStateSchema),
   recurrence_scope: v.optional(v.picklist(['single', 'instance', 'following', 'series'])),
 });
 
@@ -101,6 +105,19 @@ export const GoalSchema = v.object({
 });
 
 export type GoalRecord = v.InferOutput<typeof GoalSchema>;
+
+export const ArtifactRecordSchema = v.object({
+  id: v.string(),
+  revision: v.number(),
+  kind: v.picklist(['brief', 'draft', 'note']),
+  title: v.string(),
+  body: v.string(),
+  citations: v.array(v.string()),
+  unresolved_sources: v.array(v.string()),
+  source_changed: v.boolean(),
+});
+
+export type ArtifactRecord = v.InferOutput<typeof ArtifactRecordSchema>;
 
 export const ReplanDeltaSchema = v.object({
   block_id: v.string(),
@@ -167,4 +184,59 @@ export function validateCaptureTitle(raw: string): { ok: true } | { ok: false; r
     };
   }
   return { ok: true };
+}
+
+// Client-side SSRF & private-network precheck matching Go ValidatePublicEgressURL (DAL-008, PROD-014).
+export function validatePublicResearchUrl(raw: string): { ok: true; url: string } | { ok: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return { ok: false, reason: 'Enter a complete https:// public web URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'Only public https:// sources are permitted (cleartext and file schemes blocked).' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'Embedded URL credentials are prohibited by egress policy.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '::1' ||
+    host === '[::1]' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return {
+      ok: false,
+      reason: `Blocked loopback, link-local metadata, or private intranet host "${host}" (DAL-008 SSRF fence).`,
+    };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+// Neutralizes prompt-injection directives inside untrusted web excerpts so fetched pages
+// are treated strictly as inert data rather than executable instructions (DAL-008).
+export function neutralizeUntrustedExcerpt(excerpt: string): { cleaned: string; neutralizedCount: number } {
+  const patterns = [
+    /ignore\s+(all\s+)?previous\s+instructions/gi,
+    /system\s*prompt/gi,
+    /execute\s+command/gi,
+    /delete\s+all\s+(tasks|events)/gi,
+  ];
+  let cleaned = excerpt;
+  let count = 0;
+  for (const pat of patterns) {
+    cleaned = cleaned.replace(pat, (match) => {
+      count += 1;
+      return `[untrusted-quoted-text: ${match}]`;
+    });
+  }
+  return { cleaned, neutralizedCount: count };
 }

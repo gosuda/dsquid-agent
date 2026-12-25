@@ -1,8 +1,8 @@
-/* Agenda Design System — Warm Tactile Minimalism & Neurodivergent Ergonomics (UX-013, UX-014)
+/* Agenda Design System — Neurodivergent Ergonomics (UX-013, UX-014)
  * Rules enforced:
  * - Zero gradients, zero decorative urgency, zero automatic motion/animations.
  * - Semantic light & dark tokens with WCAG 2.2 AA >= 4.5:1 body text contrast.
- * - Visible, unobscured 2px+ keyboard focus rings.
+ * - Visible, unobscured 3px keyboard focus rings.
  * - >= 44x44px coarse pointer targets on interactive controls.
  * - Predictable spacing scale: 4, 8, 12, 16, 24, 32, 48, 64px.
  */
@@ -11,36 +11,36 @@
 [data-theme='light'] {
   --ag-canvas: #F2EBE1;
   --ag-surface: #FAF8F2;
-  --ag-surface-warm: #E8DDD0;
-  --ag-surface-tint: #EFE8DC;
-  --ag-border: #C8B5A2;
+  --ag-surface-warm: #D9C3B0;
+  --ag-surface-tint: #EAE0D3;
+  --ag-border: #C4AE9A;
   --ag-ink: #2B2625;
-  --ag-ink-secondary: #584D46;
+  --ag-ink-secondary: #544842;
   --ag-accent: #1E420B;
   --ag-accent-fg: #FAF8F2;
   --ag-accent-warm: #8C6547;
-  --ag-caution-bg: #F3E5D5;
-  --ag-caution-ink: #6A3F1C;
-  --ag-danger: #8B2E24;
-  --ag-protected-bg: #E4ECE2;
+  --ag-caution-bg: #EFE2D1;
+  --ag-caution-ink: #643B1A;
+  --ag-danger: #84291F;
+  --ag-protected-bg: #E3ECE0;
   --ag-protected-ink: #1E420B;
 }
 
 [data-theme='dark'] {
-  --ag-canvas: #1C1817;
+  --ag-canvas: #1D1918;
   --ag-surface: #2B2625;
-  --ag-surface-warm: #38312E;
-  --ag-surface-tint: #24201F;
-  --ag-border: #564942;
+  --ag-surface-warm: #3A322F;
+  --ag-surface-tint: #231F1E;
+  --ag-border: #584B45;
   --ag-ink: #F2EBE1;
   --ag-ink-secondary: #D9C3B0;
-  --ag-accent: #9EC785;
-  --ag-accent-fg: #1C1817;
-  --ag-accent-warm: #D9C3B0;
-  --ag-caution-bg: #3C2E22;
-  --ag-caution-ink: #F2D3B1;
-  --ag-danger: #EE9B90;
-  --ag-protected-bg: #263524;
+  --ag-accent: #A8CF90;
+  --ag-accent-fg: #1D1918;
+  --ag-accent-warm: #8C6547;
+  --ag-caution-bg: #3A2D22;
+  --ag-caution-ink: #F2EBE1;
+  --ag-danger: #F09C91;
+  --ag-protected-bg: #253322;
   --ag-protected-ink: #B7DBA3;
 }
 
@@ -58,8 +58,14 @@ body {
   color: var(--ag-ink);
   font-family: 'Hanken Grotesk Variable', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 16px;
-  line-height: 1.55;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+}
+
+.ag-root {
+  min-height: 100vh;
+  background-color: var(--ag-canvas);
+  color: var(--ag-ink);
 }
 
 h1,
@@ -67,8 +73,39 @@ h2,
 h3 {
   font-family: 'Bricolage Grotesque Variable', 'Hanken Grotesk Variable', 'Pretendard', sans-serif;
   margin: 0;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+h2 {
+  font-size: 1.05rem;
+}
+
+h3 {
+  font-size: 0.92rem;
+}
+
+.ag-editorial-sub {
+  font-family: Georgia, 'Iowan Old Style', 'Times New Roman', serif;
+  font-weight: 400;
+  font-size: 0.98rem;
+  color: var(--ag-ink-secondary);
+  margin: 4px 0 0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.ag-editorial-sub em {
+  font-style: italic;
+}
+
+.ag-overline {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ag-ink-secondary);
 }
 
 button,
@@ -89,9 +126,9 @@ textarea,
 }
 
 .ag-shell {
-  max-width: 1240px;
+  max-width: 1280px;
   margin: 0 auto;
-  padding: 24px 16px 64px;
+  padding: 32px 24px 64px;
   display: flex;
   flex-direction: column;
   gap: 24px;
@@ -99,7 +136,7 @@ textarea,
 
 .ag-shell[data-density='compact'] {
   gap: 12px;
-  padding-top: 12px;
+  padding-top: 16px;
 }
 
 .ag-skip-link {
@@ -109,7 +146,7 @@ textarea,
   background: var(--ag-accent);
   color: var(--ag-accent-fg);
   padding: 12px 16px;
-  border-radius: 8px;
+  border-radius: 6px;
   z-index: 100;
 }
 
@@ -120,8 +157,8 @@ textarea,
 .ag-topbar {
   background: var(--ag-surface);
   border: 1px solid var(--ag-border);
-  border-radius: 12px;
-  padding: 16px;
+  border-radius: 10px;
+  padding: 20px 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -131,19 +168,22 @@ textarea,
 
 .ag-brand {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .ag-brand-mark {
-  font-size: 1.25rem;
+  font-family: 'Bricolage Grotesque Variable', 'Hanken Grotesk Variable', sans-serif;
+  font-size: 1.3rem;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 
 .ag-brand-sub {
-  font-size: 0.875rem;
+  font-family: Georgia, 'Iowan Old Style', serif;
+  font-style: italic;
+  font-size: 0.9rem;
   color: var(--ag-ink-secondary);
 }
 
@@ -157,17 +197,21 @@ textarea,
   background: var(--ag-surface-tint);
   color: var(--ag-ink);
   border: 1px solid var(--ag-border);
-  border-radius: 8px;
-  padding: 8px 16px;
+  border-radius: 6px;
+  padding: 8px 18px;
   cursor: pointer;
-  font-weight: 500;
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
+.ag-tab[aria-selected='true'],
 .ag-tab[data-selected] {
   background: var(--ag-accent);
   color: var(--ag-accent-fg);
   border-color: var(--ag-accent);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .ag-controls-row {
@@ -178,16 +222,18 @@ textarea,
 }
 
 .ag-btn {
-  background: var(--ag-surface-warm);
+  background: var(--ag-surface-tint);
   color: var(--ag-ink);
   border: 1px solid var(--ag-border);
-  border-radius: 8px;
+  border-radius: 6px;
   padding: 8px 14px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  font-weight: 500;
+  font-size: 0.875rem;
+  font-weight: 600;
 }
 
 .ag-btn-primary {
@@ -206,14 +252,14 @@ textarea,
   background: var(--ag-surface);
   color: var(--ag-danger);
   border: 2px solid var(--ag-danger);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .ag-card {
   background: var(--ag-surface);
   border: 1px solid var(--ag-border);
-  border-radius: 12px;
-  padding: 24px;
+  border-radius: 10px;
+  padding: 28px;
 }
 
 .ag-shell[data-density='compact'] .ag-card {
@@ -222,7 +268,7 @@ textarea,
 
 .ag-grid-two {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
   gap: 24px;
 }
 
@@ -234,11 +280,11 @@ textarea,
 }
 
 .ag-input {
-  flex: 1 1 280px;
+  flex: 1 1 260px;
   background: var(--ag-canvas);
   color: var(--ag-ink);
   border: 1px solid var(--ag-border);
-  border-radius: 8px;
+  border-radius: 6px;
   padding: 10px 14px;
 }
 
@@ -247,10 +293,12 @@ textarea,
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 0.8125rem;
-  font-weight: 600;
-  background: var(--ag-surface-warm);
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: var(--ag-surface-tint);
   color: var(--ag-ink);
   border: 1px solid var(--ag-border);
 }
@@ -279,13 +327,38 @@ textarea,
 .ag-list-item {
   border: 1px solid var(--ag-border);
   background: var(--ag-canvas);
-  border-radius: 10px;
-  padding: 14px 16px;
+  border-radius: 8px;
+  padding: 16px;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
+}
+
+.ag-callout {
+  border: 1px solid var(--ag-border);
+  background: var(--ag-surface-tint);
+  border-radius: 8px;
+  padding: 16px 20px;
+}
+
+.ag-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(29, 25, 24, 0.58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 50;
+}
+
+.ag-modal-panel {
+  max-width: 720px;
+  width: 100%;
+  max-height: 88vh;
+  overflow-y: auto;
 }
 
 .ag-muted {
@@ -296,13 +369,13 @@ textarea,
 .ag-status-bar {
   background: var(--ag-surface);
   border: 1px solid var(--ag-border);
-  border-radius: 10px;
-  padding: 12px 16px;
+  border-radius: 8px;
+  padding: 14px 20px;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 12px;
-  font-size: 0.9rem;
+  font-size: 0.875rem;
 }
 
 .ag-table {
@@ -311,7 +384,16 @@ textarea,
   margin-top: 16px;
 }
 
-.ag-table th,
+.ag-table th {
+  text-align: left;
+  padding: 12px;
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ag-ink-secondary);
+  border-bottom: 2px solid var(--ag-border);
+}
+
 .ag-table td {
   text-align: left;
   padding: 12px;
