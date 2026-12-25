@@ -186,6 +186,22 @@ export function validateCaptureTitle(raw: string): { ok: true } | { ok: false; r
   return { ok: true };
 }
 
+function isBlockedIPv4Octets(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+    (a === 169 && b === 254) || // Link-local metadata
+    (a === 172 && b >= 16 && b <= 31) || // RFC1918
+    (a === 192 && b === 168) || // RFC1918
+    (a === 192 && b === 0) ||
+    (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+    (a === 203 && b === 0) ||
+    a >= 224 // Multicast & reserved
+  );
+}
+
 // Client-side SSRF & private-network precheck matching Go ValidatePublicEgressURL (DAL-008, PROD-014).
 export function validatePublicResearchUrl(raw: string): { ok: true; url: string } | { ok: false; reason: string } {
   let parsed: URL;
@@ -200,23 +216,58 @@ export function validatePublicResearchUrl(raw: string): { ok: true; url: string 
   if (parsed.username || parsed.password) {
     return { ok: false, reason: 'Embedded URL credentials are prohibited by egress policy.' };
   }
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === '::1' ||
-    host === '[::1]' ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    rawHost === '' ||
+    rawHost === 'localhost' ||
+    rawHost.endsWith('.localhost') ||
+    rawHost.endsWith('.local') ||
+    rawHost.endsWith('.internal') ||
+    rawHost === '::' ||
+    rawHost === '::1' ||
+    /^(fc|fd)[0-9a-f]{0,2}:/i.test(rawHost) || // IPv6 ULA fc00::/7
+    /^fe[89ab][0-9a-f]:/i.test(rawHost) || // IPv6 Link-Local fe80::/10
+    /^ff[0-9a-f]{2}:/i.test(rawHost) // IPv6 Multicast ff00::/8
   ) {
     return {
       ok: false,
-      reason: `Blocked loopback, link-local metadata, or private intranet host "${host}" (DAL-008 SSRF fence).`,
+      reason: `Blocked loopback, link-local metadata, or private intranet host "${parsed.hostname}" (DAL-008 SSRF fence).`,
     };
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(rawHost);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (isBlockedIPv4Octets(a, b)) {
+      return {
+        ok: false,
+        reason: `Blocked loopback, CGNAT, link-local metadata, or private intranet host "${parsed.hostname}" (DAL-008 SSRF fence).`,
+      };
+    }
+  }
+  // Block IPv4-mapped IPv6 literals (both dotted ::ffff:169.254.169.254 and normalized hex ::ffff:a9fe:a9fe)
+  const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(rawHost);
+  if (mappedHexMatch) {
+    const hi = parseInt(mappedHexMatch[1]!, 16);
+    const a = (hi >> 8) & 0xff;
+    const b = hi & 0xff;
+    if (isBlockedIPv4Octets(a, b)) {
+      return {
+        ok: false,
+        reason: `Blocked IPv4-mapped private or metadata address "${parsed.hostname}" (DAL-008 SSRF fence).`,
+      };
+    }
+  }
+  const mappedDottedMatch = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(rawHost);
+  if (mappedDottedMatch) {
+    const a = Number(mappedDottedMatch[1]);
+    const b = Number(mappedDottedMatch[2]);
+    if (isBlockedIPv4Octets(a, b)) {
+      return {
+        ok: false,
+        reason: `Blocked IPv4-mapped private or metadata address "${parsed.hostname}" (DAL-008 SSRF fence).`,
+      };
+    }
   }
   return { ok: true, url: parsed.toString() };
 }

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   validateCaptureTitle,
   validatePublicResearchUrl,
@@ -222,6 +222,9 @@ export function App(): React.JSX.Element {
   const [compactDensity, setCompactDensity] = useState<boolean>(false);
   const [plansView, setPlansView] = useState<'list' | 'day' | 'week' | 'month'>('list');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const modalOpenerRef = useRef<HTMLElement | null>(null);
+  const quietRestReturnBtnRef = useRef<HTMLButtonElement | null>(null);
+  const boundariesCloseBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [tasks, setTasks] = useState<TaskRecord[]>(INITIAL_TASKS);
   const [events, setEvents] = useState<CalendarEventRecord[]>(INITIAL_EVENTS);
@@ -307,6 +310,55 @@ export function App(): React.JSX.Element {
   const [statusMessage, setStatusMessage] = useState<string>(
     'Accepted by owner · Manual core works offline without a model.',
   );
+
+  const openQuietRestModal = useCallback((): void => {
+    if (document.activeElement instanceof HTMLElement) {
+      modalOpenerRef.current = document.activeElement;
+    }
+    setQuietRestOpen(true);
+  }, []);
+
+  const closeQuietRestModal = useCallback((): void => {
+    setQuietRestOpen(false);
+    modalOpenerRef.current?.focus();
+  }, []);
+
+  const openBoundariesModal = useCallback((): void => {
+    if (document.activeElement instanceof HTMLElement) {
+      modalOpenerRef.current = document.activeElement;
+    }
+    setBoundariesOpen(true);
+  }, []);
+
+  const closeBoundariesModal = useCallback((): void => {
+    setBoundariesOpen(false);
+    modalOpenerRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!quietRestOpen && !boundariesOpen) {
+      return;
+    }
+    if (quietRestOpen) {
+      quietRestReturnBtnRef.current?.focus();
+    } else if (boundariesOpen) {
+      boundariesCloseBtnRef.current?.focus();
+    }
+    const onWindowKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (quietRestOpen) {
+          closeQuietRestModal();
+        } else if (boundariesOpen) {
+          closeBoundariesModal();
+        }
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown);
+    };
+  }, [quietRestOpen, boundariesOpen, closeQuietRestModal, closeBoundariesModal]);
 
   const filteredTasks = tasks.filter((tk) => {
     if (tk.archived) return false;
@@ -396,14 +448,16 @@ export function App(): React.JSX.Element {
     setFocusSession((prev) =>
       prev.active ? { ...prev, paused: true, checkInOpen: false } : prev,
     );
-    setQuietRestOpen(true);
+    openQuietRestModal();
     setStatusMessage(
       'Pause & Ground active: Mindful timer paused first, reviewed low-input Quiet Rest opened (MND-014).',
     );
   }
 
   function handleUnconditionalStop(): void {
-    setQuietRestOpen(false);
+    if (quietRestOpen) {
+      closeQuietRestModal();
+    }
     setFocusSession({ active: false, paused: false, durationMin: 25, fenced: true, checkInOpen: false });
     setStatusMessage(
       'Stopped locally immediately [suppression fence committed · zero task or calendar mutations].',
@@ -794,7 +848,7 @@ export function App(): React.JSX.Element {
               Pause &amp; Ground
             </button>
 
-            <button type="button" className="ag-btn" onClick={() => setQuietRestOpen(true)}>
+            <button type="button" className="ag-btn" onClick={openQuietRestModal}>
               Quiet Rest
             </button>
 
@@ -839,7 +893,7 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="ag-btn"
-              onClick={() => setBoundariesOpen(true)}
+              onClick={openBoundariesModal}
             >
               Boundaries &amp; Matrix
             </button>
@@ -1614,14 +1668,9 @@ export function App(): React.JSX.Element {
           )}
         </main>
 
-        {/* Voluntary Quiet Rest Modal (UX-010, MND-014) */}
+        {/* Voluntary Quiet Rest Modal (UX-010, MND-014, UX-014) */}
         {quietRestOpen && (
-          <div
-            className="ag-modal-backdrop"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setQuietRestOpen(false);
-            }}
-          >
+          <div className="ag-modal-backdrop">
             <div
               role="dialog"
               aria-modal="true"
@@ -1663,9 +1712,10 @@ export function App(): React.JSX.Element {
 
               <div className="ag-controls-row" style={{ marginTop: 20 }}>
                 <button
+                  ref={quietRestReturnBtnRef}
                   type="button"
                   className="ag-btn ag-btn-primary"
-                  onClick={() => setQuietRestOpen(false)}
+                  onClick={closeQuietRestModal}
                 >
                   Return to Workspace
                 </button>
@@ -1677,14 +1727,9 @@ export function App(): React.JSX.Element {
           </div>
         )}
 
-        {/* Declared Compatibility Matrix & Privacy Inventory Modal (CAL-001, PRV-001) */}
+        {/* Declared Compatibility Matrix & Privacy Inventory Modal (CAL-001, PRV-001, UX-014) */}
         {boundariesOpen && (
-          <div
-            className="ag-modal-backdrop"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setBoundariesOpen(false);
-            }}
-          >
+          <div className="ag-modal-backdrop">
             <div
               role="dialog"
               aria-modal="true"
@@ -1722,9 +1767,10 @@ export function App(): React.JSX.Element {
 
               <div className="ag-controls-row" style={{ marginTop: 20 }}>
                 <button
+                  ref={boundariesCloseBtnRef}
                   type="button"
                   className="ag-btn ag-btn-primary"
-                  onClick={() => setBoundariesOpen(false)}
+                  onClick={closeBoundariesModal}
                 >
                   Close Matrix
                 </button>

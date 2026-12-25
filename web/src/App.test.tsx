@@ -48,6 +48,20 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     expect(screen.getByText(/Protected recovery break kept untouched/i)).toBeInTheDocument();
   });
 
+  it('moves focus into WAI-ARIA dialogs on open, closes via window Escape, and restores focus to the trigger button (UX-014)', () => {
+    render(<App />);
+    const quietTrigger = screen.getByRole('button', { name: 'Quiet Rest' });
+    quietTrigger.focus();
+    fireEvent.click(quietTrigger);
+
+    const returnBtn = screen.getByRole('button', { name: /Return to Workspace/i });
+    expect(document.activeElement).toBe(returnBtn);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /Quiet Rest/i })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(quietTrigger);
+  });
+
   it('previews side-effect-free iCalendar imports and strips private prep notes from sanitized Busy exports (CAL-017, UX-011)', () => {
     render(<App />);
     fireEvent.click(screen.getByRole('tab', { name: 'Library' }));
@@ -60,8 +74,12 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     expect(exportBox.textContent).not.toContain('Camera optional');
   });
 
-  it('blocks SSRF metadata targets, neutralizes prompt injections in G1 research briefs, and preserves accepted Library briefs across scoped conversation erasure (DAL-008, PROD-001, PRV-004, PRV-014)', () => {
+  it('blocks SSRF metadata/CGNAT/trailing-dot/IPv4-mapped targets, neutralizes prompt injections in G1 research briefs, and preserves accepted Library briefs across scoped conversation erasure (DAL-008, PROD-001, PRV-004, PRV-014)', () => {
     expect(validatePublicResearchUrl('https://169.254.169.254/latest/meta-data').ok).toBe(false);
+    expect(validatePublicResearchUrl('https://localhost./api/v1/snapshot').ok).toBe(false);
+    expect(validatePublicResearchUrl('https://100.64.0.10/internal').ok).toBe(false);
+    expect(validatePublicResearchUrl('https://[::ffff:169.254.169.254]/meta').ok).toBe(false);
+    expect(validatePublicResearchUrl('https://[fc00::1]/secret').ok).toBe(false);
     expect(validatePublicResearchUrl('http://example.com').ok).toBe(false);
     expect(validatePublicResearchUrl('https://www.w3.org/TR/WCAG22/').ok).toBe(true);
 
