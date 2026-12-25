@@ -1,5 +1,6 @@
 // Package api exposes Agenda's authenticated local HTTP command boundary,
-// state snapshot endpoint, bounded Dalgona assistant queries, and signed static
+// state snapshot endpoint, bounded Dalgona assistant queries, Q1 iCalendar
+// import/export + portable departure archive routes, and signed static
 // Web UI serving without exposing any raw Dalgona socket (ARC-003, ARC-009, ARC-010, API-014).
 package api
 
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gosuda/dsquid-agent/internal/calendar"
 	"github.com/gosuda/dsquid-agent/internal/domain"
 	"github.com/gosuda/dsquid-agent/internal/integrations/dalgona"
 	"github.com/gosuda/dsquid-agent/internal/protocol"
@@ -45,6 +47,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/snapshot", s.requireAuth(s.handleSnapshot))
 	mux.HandleFunc("POST /api/v1/commands", s.requireAuth(s.handleCommand))
 	mux.HandleFunc("POST /api/v1/assist", s.requireAuth(s.handleAssist))
+	mux.HandleFunc("POST /api/v1/schedule/import-preview", s.requireAuth(s.handleICSImportPreview))
+	mux.HandleFunc("POST /api/v1/schedule/import-commit", s.requireAuth(s.handleICSImportCommit))
+	mux.HandleFunc("POST /api/v1/schedule/import-undo", s.requireAuth(s.handleICSImportUndo))
+	mux.HandleFunc("GET /api/v1/schedule/export.ics", s.requireAuth(s.handleICSExport))
+	mux.HandleFunc("GET /api/v1/archive/export", s.requireAuth(s.handleArchiveExport))
 
 	if s.staticDir != "" {
 		fs := http.FileServer(http.Dir(s.staticDir))
@@ -148,6 +155,106 @@ func (s *Server) handleAssist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleICSImportPreview(w http.ResponseWriter, r *http.Request) {
+	// CAL-006: Admitted byte handle capped at 10 MiB
+	limited := io.LimitReader(r.Body, calendar.MaxImportBytes+1024)
+	raw, err := io.ReadAll(limited)
+	if err != nil || len(raw) > calendar.MaxImportBytes+512 {
+		writeDomainError(w, domain.NewError(domain.ErrResourceLimit, "import stream exceeds 10 MiB ceiling"))
+		return
+	}
+	var req struct {
+		ImportSourceID string `json:"import_source_id"`
+		ICSContent     string `json:"ics_content"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import preview request"))
+		return
+	}
+	prev, prevErr := s.store.PreviewICSImport(req.ImportSourceID, []byte(req.ICSContent))
+	if prevErr != nil {
+		writeDomainError(w, prevErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, prev)
+}
+
+func (s *Server) handleICSImportCommit(w http.ResponseWriter, r *http.Request) {
+	limited := io.LimitReader(r.Body, 16*1024)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read commit request"))
+		return
+	}
+	var req struct {
+		PreviewID    string `json:"preview_id"`
+		SourceDigest string `json:"source_digest"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import commit request"))
+		return
+	}
+	auth := protocol.AuthContext{
+		PrincipalScope: "owner:local",
+		DeviceID:       "linux-host",
+		OwnerEpoch:     s.store.ActiveEpoch(),
+		LocalOwner:     true,
+	}
+	batch, commitErr := s.store.CommitICSImport(auth, req.PreviewID, req.SourceDigest)
+	if commitErr != nil {
+		writeDomainError(w, commitErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, batch)
+}
+
+func (s *Server) handleICSImportUndo(w http.ResponseWriter, r *http.Request) {
+	limited := io.LimitReader(r.Body, 16*1024)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "failed to read undo request"))
+		return
+	}
+	var req struct {
+		BatchID string `json:"batch_id"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeDomainError(w, domain.NewError(domain.ErrInvalidInput, "invalid import undo request"))
+		return
+	}
+	if err := s.store.UndoICSImportBatch(req.BatchID); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"undone": true, "batch_id": req.BatchID})
+}
+
+func (s *Server) handleICSExport(w http.ResponseWriter, r *http.Request) {
+	busyOnly := r.URL.Query().Get("busy_only") == "1" || r.URL.Query().Get("busy_only") == "true"
+	arch, err := s.store.BuildPortableArchive(busyOnly)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, arch.ICSExport)
+}
+
+func (s *Server) handleArchiveExport(w http.ResponseWriter, r *http.Request) {
+	busyOnly := r.URL.Query().Get("busy_only") == "1" || r.URL.Query().Get("busy_only") == "true"
+	arch, err := s.store.BuildPortableArchive(busyOnly)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, arch)
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
