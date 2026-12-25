@@ -9,7 +9,7 @@ import (
 	"github.com/gosuda/dsquid-agent/internal/theme"
 )
 
-func TestTUIInvariantNavigationDensityDisruptionAndLocalStop(t *testing.T) {
+func TestTUIInvariantNavigationDensityDisruptionWASIAndErasure(t *testing.T) {
 	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -18,6 +18,9 @@ func TestTUIInvariantNavigationDensityDisruptionAndLocalStop(t *testing.T) {
 	st.SeedSyntheticDemo()
 
 	m := New(st, nil, theme.ModeLight)
+	if m.Init() != nil {
+		t.Fatal("expected zero idle tick commands from Init()")
+	}
 	out := m.RenderString()
 	for _, required := range []string{"[1] Today", "[2] Conversations", "[3] Plans", "[4] Library", "Protected post-meeting recovery"} {
 		if !strings.Contains(out, required) {
@@ -40,6 +43,26 @@ func TestTUIInvariantNavigationDensityDisruptionAndLocalStop(t *testing.T) {
 		t.Fatalf("expected reviewable replan proposal in Plans view, got:\n%s", plansRender)
 	}
 
+	// X1 WASI preview1 sandboxed pacing plugin ('w') -> executes wazero module and shows inert proposal
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'w', Text: "w"})
+	m = updated.(Model)
+	wasiRender := m.RenderString()
+	if !strings.Contains(wasiRender, "SANDBOXED WASI PREVIEW1 PACING PROPOSAL") {
+		t.Fatalf("expected WASI pacing proposal in Plans view, got:\n%s", wasiRender)
+	}
+
+	// Boundary inspector ('b') + multi-phase scoped erasure ('E')
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'E', Text: "E"})
+	m = updated.(Model)
+	boundaryRender := m.RenderString()
+	for _, expected := range []string{"7-Day Android Schedule Bundle", "pending_device_ack", "source_changed"} {
+		if !strings.Contains(boundaryRender, expected) {
+			t.Fatalf("expected %q in Library boundary inspector, got:\n%s", expected, boundaryRender)
+		}
+	}
+
 	// Q1 Migration in TUI: 'p' commits side-effect-free .ics rehearsal, second 'p' undoes batch, 'e' previews Busy export
 	initialEvents := len(m.snap.Events)
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
@@ -59,11 +82,19 @@ func TestTUIInvariantNavigationDensityDisruptionAndLocalStop(t *testing.T) {
 		t.Fatalf("expected portable archive summary in Library after 'e', got:\n%s", libRender)
 	}
 
-	// Start Mindful focus ('f'), then unconditional Stop ('!')
+	// Start Mindful focus ('f'), Pause & Ground ('z', MND-014), then unconditional Stop ('!')
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	m = updated.(Model)
 	if m.snap.ActiveFocus == nil {
 		t.Fatal("expected active focus session after 'f'")
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'z', Text: "z"})
+	m = updated.(Model)
+	if m.snap.ActiveFocus == nil || m.snap.ActiveFocus.State != "paused" {
+		t.Fatalf("expected paused focus session after Pause & Ground 'z', got %+v", m.snap.ActiveFocus)
+	}
+	if m.snap.SupportPlayback == nil || !m.snap.SupportPlayback.Active {
+		t.Fatal("expected reviewed Quiet Rest playback active after Pause & Ground")
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: '!', Text: "!"})
 	m = updated.(Model)

@@ -34,8 +34,10 @@ func (m Model) RenderString() string {
 	cardStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(p.Border)).
-		Padding(0, 2).
-		Width(maxInt(64, m.width-4))
+		Background(lipgloss.Color(p.Surface)).
+		Foreground(lipgloss.Color(p.Ink)).
+		Padding(1, 2).
+		Width(maxInt(68, m.width-4))
 
 	accentBadge := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(p.Accent)).
@@ -69,8 +71,11 @@ func (m Model) RenderString() string {
 		focusWord = fmt.Sprintf("Mindful: %s · %dm/%dm [Device-Owned]", strings.ToUpper(string(af.State)), af.AccumulatedSeconds/60, af.DurationSeconds/60)
 	}
 
-	topRow := headerStyle.Render("AGENDA") + " " + strings.Join(tabs, " ")
-	metaRow := mutedStyle.Render(fmt.Sprintf("  %s  │  %s  │  Theme: %s [t]  │  Stop All [!]", focusWord, quietWord, m.mode))
+	topRow := headerStyle.Render("AGENDA") + "  " + strings.Join(tabs, " ")
+	metaRow := mutedStyle.Render(fmt.Sprintf(
+		"  %s  │  %s  │  Epoch %d · Gen %d  │  Theme: %s [t]  │  Pause&Ground [z]  │  Stop [!]",
+		focusWord, quietWord, m.snap.OwnerEpoch, m.snap.ErasureGeneration, m.mode,
+	))
 
 	// 2. Optional Low-Input Silent Rest Overlay (MND-014, UX-010)
 	var restBanner string
@@ -82,17 +87,20 @@ func (m Model) RenderString() string {
 		)
 	}
 
-	// 3. Capture Bar (UX-003)
+	// 3. Capture / Search / Ask Bar (UX-003, PRV-007)
 	var captureBar string
 	if m.capturing {
 		title := "DIRECT CAPTURE (verbatim · no project/date required)"
-		if m.captureKind == "ask" {
+		switch m.captureKind {
+		case "ask":
 			title = fmt.Sprintf("ASK AGENDA (requested involvement: %s)", m.involvement)
+		case "search":
+			title = "UNLOCKED IN-MEMORY TASK FILTER (0 plaintext search index on disk)"
 		}
 		captureBar = cardStyle.Render(
 			accentBadge.Render(title) + "\n" +
 				"> " + m.capturePrompt + "█\n" +
-				mutedStyle.Render("[Enter] Save / Submit   [Esc] Cancel"),
+				mutedStyle.Render("[Enter] Confirm   [Esc] Cancel / Clear"),
 		)
 	}
 
@@ -112,7 +120,7 @@ func (m Model) RenderString() string {
 	// 5. Fixed Bottom Dock: Status + Accessible Keyboard Controls
 	statusLine := cardStyle.Render(
 		accentBadge.Render("STATUS · ") + m.statusBanner + "\n" +
-			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [m] Smaller Day  [l] Late  [f] Mindful  [r] Rest  [p] .ics Import/Undo  [e] Busy Export  [!] Stop  [q] Quit"),
+			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [/] Filter  [m/l/g] Disruptions  [w] WASI Pacing  [f/z] Mindful/Ground  [b] Boundaries  [p/e] .ics  [!] Stop  [q] Quit"),
 	)
 
 	sections := []string{topRow, metaRow}
@@ -139,12 +147,12 @@ func (m Model) View() tea.View {
 }
 
 func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
-	// Chosen next action + Resumable checkpoint + Genuine commitments & protected buffers + Zero-guilt disruptions
+	vt := m.visibleTasks()
 	var nextLines []string
-	for idx, tk := range m.snap.Tasks {
-		if tk.Archived {
-			continue
-		}
+	if m.searchQuery != "" {
+		nextLines = append(nextLines, muted.Render(fmt.Sprintf("  Active in-memory filter: %q (%d shown · press '/' then Esc to clear)", m.searchQuery, len(vt))))
+	}
+	for idx, tk := range vt {
 		prefix := "  "
 		if idx == m.cursor {
 			prefix = "▸ "
@@ -160,8 +168,8 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 		}
 		nextLines = append(nextLines, line)
 	}
-	if len(nextLines) == 0 {
-		nextLines = append(nextLines, muted.Render("  No tasks in list. Press 'c' to capture a thought verbatim."))
+	if len(vt) == 0 {
+		nextLines = append(nextLines, muted.Render("  No matching tasks. Press 'c' to capture a thought verbatim."))
 	}
 
 	var schedLines []string
@@ -192,7 +200,7 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 		"  [m] Make today smaller   [l] I'm running late   [g] Something changed"
 
 	return card.Render(
-		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore)") + "\n" +
+		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore  [/] Filter)") + "\n" +
 			strings.Join(nextLines, "\n") +
 			cpSection + "\n\n" +
 			accent.Render("GENUINE COMMITMENTS, TRANSITIONS & RECOVERY") + "\n" +
@@ -221,7 +229,7 @@ func (m Model) renderConversations(card, accent, muted lipgloss.Style) string {
 }
 
 func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
-	viewBar := fmt.Sprintf("Schedule View [v]: %s  │  Sections: Schedule · Tasks (%d) · Goals (%d) · Routines",
+	viewBar := fmt.Sprintf("Schedule View [v]: %s  │  WASI Pacing Heuristic [w]  │  Tasks (%d) · Goals (%d)",
 		plansViewNames[m.plansView], len(m.snap.Tasks), len(m.snap.Goals))
 
 	var propBox string
@@ -238,6 +246,12 @@ func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
 		}
 		propBox = caution.Render("REVIEWABLE REPLAN PROPOSAL ("+string(pr.Disruption)+") — Press [Enter] to Accept") + "\n" +
 			"  " + pr.Summary + "\n" + strings.Join(deltaLines, "\n") + "\n\n"
+	}
+
+	var pluginBox string
+	if m.lastPluginSummary != "" {
+		pluginBox = accent.Render("SANDBOXED WASI PREVIEW1 PACING PROPOSAL (PLG-004..PLG-008 · inert until accepted)") + "\n" +
+			"  " + m.lastPluginSummary + "\n\n"
 	}
 
 	var goalLines []string
@@ -279,6 +293,7 @@ func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
 		accent.Render("PLANS · SCHEDULE, TASKS, GOALS & ROUTINES") + "\n" +
 			viewBar + "\n\n" +
 			propBox +
+			pluginBox +
 			strings.Join(viewBody, "\n") + "\n\n" +
 			accent.Render("GOALS & DEFINITION OF ENOUGH (pausing/retiring carries zero penalty)") + "\n" +
 			strings.Join(goalLines, "\n"),
@@ -288,8 +303,12 @@ func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
 func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 	var artLines []string
 	for _, a := range m.snap.Artifacts {
-		artLines = append(artLines, fmt.Sprintf("  ■ [%s · %s] %s\n    %s",
-			strings.ToUpper(a.Kind), a.Involvement, a.Title, muted.Render(firstLine(a.Body))))
+		srcTag := ""
+		if a.SourceChanged {
+			srcTag = " · [source_changed: originating thread erased]"
+		}
+		artLines = append(artLines, fmt.Sprintf("  ■ [%s · %s%s] %s\n    %s",
+			strings.ToUpper(a.Kind), a.Involvement, srcTag, a.Title, muted.Render(firstLine(a.Body))))
 	}
 	var memLines []string
 	for _, mem := range m.snap.Memories {
@@ -299,12 +318,31 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 		memLines = append(memLines, muted.Render("  No remembered facts stored."))
 	}
 
-	migrationHint := "  Press [p] to run side-effect-free .ics import rehearsal (VALARM/ATTENDEE/ATTACH suppressed), or [e] to preview sanitized Busy .ics & portable archive."
+	migrationHint := "  Press [p] to run side-effect-free .ics import rehearsal (VALARM/ATTENDEE/ATTACH suppressed), [e] for Busy .ics & archive, or [b] for Compatibility & Erasure Inspector."
 	if m.lastImportBatchID != "" {
 		migrationHint = "  Active local import batch ready (0 invitations sent) — press [p] to undo batch before external publication."
 	}
 	if m.exportPreview != "" {
 		migrationHint += "\n  " + m.exportPreview
+	}
+
+	var boundaryBox string
+	if m.boundaryOpen {
+		var matLines []string
+		for _, row := range m.compatMatrix {
+			matLines = append(matLines, fmt.Sprintf("  • %-48s │ Native: %-12s │ Google: %s",
+				truncateStr(row.Workflow, 48), row.NativeCalendar, row.GoogleCalendar))
+		}
+		bundleLine := "  • Paired Android Bundle: press [b] to refresh"
+		if m.bundleSummary != "" {
+			bundleLine = "  • " + m.bundleSummary
+		}
+		eraseLine := "  • Multi-Phase Scoped Erasure [E]: ready to purge conversation scope while preserving independent Library briefs"
+		if m.erasureSummary != "" {
+			eraseLine = "  • " + m.erasureSummary
+		}
+		boundaryBox = "\n\n" + accent.Render("DECLARED COMPATIBILITY, PAIRED BUNDLE & SCOPED ERASURE INSPECTOR (CAL-001, NOT-011, PRV-014)") + "\n" +
+			strings.Join(matLines, "\n") + "\n" + bundleLine + "\n" + eraseLine
 	}
 
 	return card.Render(
@@ -314,8 +352,17 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 			accent.Render("ICALENDAR MIGRATION & PORTABLE EXIT (CAL-017, CAL-018, UX-011, PRV-019)") + "\n" +
 			migrationHint + "\n\n" +
 			accent.Render("WHAT AGENDA REMEMBERS (explicitly accepted facts only · zero inferred diagnoses)") + "\n" +
-			strings.Join(memLines, "\n"),
+			strings.Join(memLines, "\n") +
+			boundaryBox,
 	)
+}
+
+func truncateStr(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func shortTime(iso string) string {

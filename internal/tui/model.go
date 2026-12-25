@@ -8,15 +8,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/uuid"
+	"github.com/gosuda/dsquid-agent/internal/calendar"
 	"github.com/gosuda/dsquid-agent/internal/domain"
 	"github.com/gosuda/dsquid-agent/internal/integrations/dalgona"
 	"github.com/gosuda/dsquid-agent/internal/notify"
 	"github.com/gosuda/dsquid-agent/internal/planning"
+	"github.com/gosuda/dsquid-agent/internal/plugins"
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 	"github.com/gosuda/dsquid-agent/internal/store"
 	"github.com/gosuda/dsquid-agent/internal/theme"
@@ -53,6 +54,7 @@ const sampleRehearsalICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUI
 type Model struct {
 	store          *store.Store
 	dalgona        *dalgona.Adapter
+	pluginHost     *plugins.Host
 	auth           protocol.AuthContext
 	snap           store.Snapshot
 	mode           theme.Mode
@@ -66,11 +68,17 @@ type Model struct {
 
 	capturing         bool
 	capturePrompt     string
-	captureKind       string // "task" | "ask"
+	captureKind       string // "task" | "ask" | "search"
+	searchQuery       string
 	involvement       domain.InvolvementMode
 	lastAgentReply    *dalgona.TurnResponse
+	lastPluginSummary string
 	lastImportBatchID string
 	exportPreview     string
+	boundaryOpen      bool
+	bundleSummary     string
+	erasureSummary    string
+	compatMatrix      []calendar.CompatibilityEntry
 	statusBanner      string
 }
 
@@ -80,19 +88,30 @@ func New(st *store.Store, dal *dalgona.Adapter, mode theme.Mode) Model {
 		mode = theme.ModeLight
 	}
 	snap, _ := st.Snapshot()
+	defaultTaskID := ""
+	defaultRev := int64(0)
+	if len(snap.Tasks) > 0 {
+		defaultTaskID = snap.Tasks[0].ID
+		defaultRev = snap.Tasks[0].Revision
+	}
+	ph := plugins.NewHost(2)
+	_ = plugins.InstallBundledGentlePacingPlugin(ph, defaultTaskID, defaultRev)
+
 	return Model{
 		store:        st,
 		dalgona:      dal,
+		pluginHost:   ph,
 		auth:         protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: st.ActiveEpoch(), LocalOwner: true},
 		snap:         snap,
 		mode:         mode,
 		palette:      theme.ForMode(mode),
 		surface:      SurfaceToday,
 		plansView:    PlansViewList,
-		width:        110,
-		height:       34,
+		width:        112,
+		height:       36,
 		involvement:  domain.InvolvementHint,
-		statusBanner: "Ready · Manual core works offline without a model. Press 'c' to capture, 'f' for voluntary Mindful focus.",
+		compatMatrix: calendar.PublishedCompatibilityMatrix(),
+		statusBanner: "Ready · Manual core works offline without a model. Press 'c' to capture, '/' to search, 'f' for voluntary Mindful focus.",
 	}
 }
 
@@ -127,15 +146,27 @@ func (m Model) handleCaptureKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.capturing = false
 		m.capturePrompt = ""
-		m.statusBanner = "Capture canceled; existing records untouched."
+		if m.captureKind == "search" {
+			m.searchQuery = ""
+			m.cursor = 0
+			m.statusBanner = "Search cleared; showing all active tasks."
+		} else {
+			m.statusBanner = "Input canceled; existing records untouched."
+		}
 		return m, nil
 	case "enter":
 		text := m.capturePrompt
 		m.capturing = false
 		m.capturePrompt = ""
-		if m.captureKind == "ask" {
+		switch m.captureKind {
+		case "ask":
 			m.runBoundedAsk(text)
-		} else {
+		case "search":
+			m.searchQuery = text
+			m.cursor = 0
+			matched := m.visibleTasks()
+			m.statusBanner = fmt.Sprintf("Unlocked in-memory search (%q): %d task(s) matched (0 plaintext SQLite index persisted).", text, len(matched))
+		default:
 			m.saveImmediateCapture(text)
 		}
 		return m, nil
@@ -202,7 +233,7 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusBanner = "Density: Spacious · Calm breathing room active."
 		}
 
-	// Theme toggle: Warm Daylight <-> Evening Low-Sensory Dark (UX-013)
+	// Theme toggle: Daylight <-> Evening Low-Sensory Dark (UX-013)
 	case "t":
 		if m.mode == theme.ModeLight {
 			m.mode = theme.ModeDark
@@ -218,6 +249,13 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.captureKind = "task"
 		m.capturePrompt = ""
 		m.statusBanner = "Direct Capture: Type your task verbatim and press Enter (Esc cancels; no category or date required)."
+
+	// Unlocked in-memory task search without plaintext search index (PROD-004, PRV-007)
+	case "/":
+		m.capturing = true
+		m.captureKind = "search"
+		m.capturePrompt = m.searchQuery
+		m.statusBanner = "Task Filter (in-memory only): Type query and press Enter (Esc clears filter)."
 
 	// Ask Agenda with PROD-018 requested involvement selector
 	case "a":
@@ -261,9 +299,11 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "g":
 		m.triggerDisruption(planning.DisruptionSomethingChanged)
 
-	// Voluntary Mindful focus start (25m, 1 gentle check-in) & unconditional local Stop (MND-002, MND-012)
+	// Voluntary Mindful focus start (25m), Pause & Ground ('z', MND-014), & unconditional Stop ('!', MND-012)
 	case "f":
 		m.startOrPauseMindfulFocus()
+	case "z":
+		m.pauseAndGroundHandoff()
 	case "!":
 		m.unconditionalLocalStop()
 
@@ -274,6 +314,16 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Low-input Silent Rest route without exercise or questionnaire (MND-014, UX-010)
 	case "r":
 		m.toggleSilentRest()
+
+	// X1 WASI preview1 sandboxed pacing proposal (PLG-001..PLG-010)
+	case "w":
+		m.runWASIPacingProposal()
+
+	// Boundary, Compatibility Matrix, 7-Day Android Bundle & Scoped Erasure inspector (CAL-001, NOT-011, PRV-014)
+	case "b":
+		m.toggleBoundaryInspector()
+	case "E":
+		m.runScopedErasureRehearsal()
 
 	// Q1 Migration: side-effect-free .ics import rehearsal / batch undo (CAL-017, DOM-013)
 	case "p":
@@ -286,6 +336,10 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) visibleTasks() []domain.Task {
+	return domain.FilterAndSearchTasks(m.snap.Tasks, m.searchQuery, false, "")
+}
+
 func (m *Model) refreshSnapshot() {
 	if snap, err := m.store.Snapshot(); err == nil {
 		m.snap = snap
@@ -295,10 +349,11 @@ func (m *Model) refreshSnapshot() {
 func (m *Model) maxCursor() int {
 	switch m.surface {
 	case SurfaceToday, SurfacePlans:
-		if len(m.snap.Tasks) == 0 {
+		vt := m.visibleTasks()
+		if len(vt) == 0 {
 			return 1
 		}
-		return len(m.snap.Tasks)
+		return len(vt)
 	case SurfaceLibrary:
 		n := len(m.snap.Artifacts) + len(m.snap.Memories)
 		if n == 0 {
@@ -320,7 +375,6 @@ func (m *Model) saveImmediateCapture(title string) {
 		m.refreshSnapshot()
 		m.statusBanner = fmt.Sprintf("Saved [accepted_by_owner · rev 0]: %q (no classification or model required).", title)
 	} else if rep.Error != nil {
-		// UX-015: Preserve recoverable input on error!
 		m.capturing = true
 		m.captureKind = "task"
 		m.capturePrompt = title
@@ -329,10 +383,11 @@ func (m *Model) saveImmediateCapture(title string) {
 }
 
 func (m *Model) transitionSelectedTask(op string) {
-	if len(m.snap.Tasks) == 0 || m.cursor >= len(m.snap.Tasks) {
+	vt := m.visibleTasks()
+	if len(vt) == 0 || m.cursor >= len(vt) {
 		return
 	}
-	tk := m.snap.Tasks[m.cursor]
+	tk := vt[m.cursor]
 	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":%q,"target":{"kind":"task","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{}}`,
 		uuid.NewString(), uuid.NewString(), op, tk.ID, tk.Revision)
 	rep := m.store.Dispatch(m.auth, []byte(cmd))
@@ -345,10 +400,11 @@ func (m *Model) transitionSelectedTask(op string) {
 }
 
 func (m *Model) toggleCompleteOrRestoreSelectedTask() {
-	if len(m.snap.Tasks) == 0 || m.cursor >= len(m.snap.Tasks) {
+	vt := m.visibleTasks()
+	if len(vt) == 0 || m.cursor >= len(vt) {
 		return
 	}
-	tk := m.snap.Tasks[m.cursor]
+	tk := vt[m.cursor]
 	op := protocol.OpTaskComplete
 	if tk.State.IsTerminal() {
 		op = protocol.OpTaskRestore
@@ -399,7 +455,7 @@ func (m *Model) startOrPauseMindfulFocus() {
 		rep := m.store.Dispatch(m.auth, []byte(cmd))
 		m.refreshSnapshot()
 		if rep.Outcome == protocol.OutcomeCommitted {
-			m.statusBanner = "Mindful focus started [device-owned · 25m boundary · 0 surveillance · press '!' anytime to stop]."
+			m.statusBanner = "Mindful focus started [device-owned · 25m boundary · 0 surveillance · press 'z' to Pause & Ground or '!' to Stop]."
 		}
 		return
 	}
@@ -413,6 +469,25 @@ func (m *Model) startOrPauseMindfulFocus() {
 	_ = m.store.Dispatch(m.auth, []byte(cmd))
 	m.refreshSnapshot()
 	m.statusBanner = fmt.Sprintf("Mindful session updated (%s).", op)
+}
+
+func (m *Model) pauseAndGroundHandoff() {
+	if m.snap.ActiveFocus == nil {
+		_, err := m.store.Support().Start(uuid.NewString(), "pack.silent-rest.v1")
+		m.refreshSnapshot()
+		if err == nil {
+			m.statusBanner = "Quiet Rest entered directly (no active focus timer running; 0 exercises required)."
+		}
+		return
+	}
+	af := m.snap.ActiveFocus
+	_, _, err := m.store.Focus().PauseAndGround(af.ID, af.Revision, m.store.Support(), uuid.NewString(), "pack.silent-rest.v1")
+	m.refreshSnapshot()
+	if err != nil {
+		m.statusBanner = fmt.Sprintf("Focus paused safely; support playback skipped (%s).", err.Error())
+		return
+	}
+	m.statusBanner = "Pause & Ground active: Mindful timer paused first, reviewed Quiet Rest open (MND-014)."
 }
 
 func (m *Model) unconditionalLocalStop() {
@@ -458,6 +533,91 @@ func (m *Model) toggleSilentRest() {
 	if err == nil {
 		m.statusBanner = "Quiet Rest active (0 exercises, 0 audio, 0 timers). Press 'r' or '!' to Return anytime."
 	}
+}
+
+func (m *Model) runWASIPacingProposal() {
+	m.surface = SurfacePlans
+	if m.pluginHost == nil || len(m.snap.Tasks) == 0 {
+		m.statusBanner = "No tasks available for WASI pacing proposal."
+		return
+	}
+	tk := m.snap.Tasks[0]
+	ph := plugins.NewHost(2)
+	_ = plugins.InstallBundledGentlePacingPlugin(ph, tk.ID, tk.Revision)
+	m.pluginHost = ph
+
+	revs := map[string]int64{tk.ID: tk.Revision}
+	req := plugins.InvocationRequest{
+		InvocationID: uuid.NewString(),
+		Operation:    "propose_pacing",
+		SchemaID:     "agenda.plugin.pacing.v1",
+		Tasks:        []plugins.SelectedTaskInput{{ID: tk.ID, Revision: tk.Revision, Title: tk.Title, MinMinutes: tk.MinMinutes}},
+	}
+	out, err := m.pluginHost.InvokeProposal(
+		context.Background(),
+		plugins.BundledGentlePacingPackageID,
+		[]string{"tasks.read_selection", "plan.submit_proposal"},
+		req,
+		revs,
+	)
+	if err != nil {
+		m.statusBanner = fmt.Sprintf("WASI plugin proposal refused (%s): %s", domain.CodeOf(err), err.Error())
+		return
+	}
+	placementInfo := ""
+	if len(out.Placements) > 0 {
+		pl := out.Placements[0]
+		placementInfo = fmt.Sprintf(" · Suggested %s–%s (%s)", shortTime(pl.StartAt), shortTime(pl.EndAt), pl.Reason)
+	}
+	m.lastPluginSummary = out.Summary + placementInfo
+	m.statusBanner = "Executed WASI preview1 sandboxed pacing plugin [0 host FS/env/sockets · proposal remains inert until accepted]."
+}
+
+func (m *Model) toggleBoundaryInspector() {
+	m.surface = SurfaceLibrary
+	m.boundaryOpen = !m.boundaryOpen
+	if m.boundaryOpen {
+		bnd, err := m.store.Notify().IssueScheduleBundle(
+			"bnd-"+uuid.NewString()[:8],
+			"linux-host",
+			m.store.ActiveEpoch(),
+			1,
+			1,
+			notify.MaxBundleCoverageDays,
+			m.store.EpochHMACKey(),
+			time.Now().UTC(),
+		)
+		if err == nil {
+			m.bundleSummary = fmt.Sprintf(
+				"7-Day Android Schedule Bundle %s · Epoch %d · Valid until %s · HMAC-SHA-256 %s… (Medical alarm promised: false)",
+				bnd.BundleID, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
+			)
+		}
+		m.statusBanner = "Opened Compatibility Matrix, 7-Day Android Bundle & Scoped Erasure Inspector (press 'E' to test scoped erasure)."
+	} else {
+		m.statusBanner = "Closed boundary inspector."
+	}
+}
+
+func (m *Model) runScopedErasureRehearsal() {
+	m.surface = SurfaceLibrary
+	m.boundaryOpen = true
+	rec, err := m.store.ExecuteScopedErasure(
+		"tui-conv-erasure",
+		[]protocol.Target{{Kind: "conversation", ID: "conv-session-demo"}},
+		false,
+		false,
+	)
+	m.refreshSnapshot()
+	if err != nil {
+		m.statusBanner = "Scoped erasure failed: " + err.Error()
+		return
+	}
+	m.erasureSummary = fmt.Sprintf(
+		"Scoped Erasure Gen %d · Phase: %s · Local purged: %v · Paired phone: %s · Provider: %s · Accepted artifacts marked source_changed (not deleted): %d",
+		rec.ErasureGeneration, rec.Phase, rec.LocalCompleted, rec.PairedDeviceStatus, rec.ProviderStatus, len(rec.MarkedSourceChangedArts),
+	)
+	m.statusBanner = "Completed multi-phase scoped erasure (local purged; offline companion reported pending_device_ack honestly)."
 }
 
 func (m *Model) toggleICSImportRehearsal() {

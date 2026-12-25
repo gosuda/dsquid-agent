@@ -22,10 +22,12 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 	"github.com/google/uuid"
+	"github.com/gosuda/dsquid-agent/internal/calendar"
 	"github.com/gosuda/dsquid-agent/internal/domain"
 	"github.com/gosuda/dsquid-agent/internal/integrations/dalgona"
 	"github.com/gosuda/dsquid-agent/internal/notify"
 	"github.com/gosuda/dsquid-agent/internal/planning"
+	"github.com/gosuda/dsquid-agent/internal/plugins"
 	"github.com/gosuda/dsquid-agent/internal/protocol"
 	"github.com/gosuda/dsquid-agent/internal/store"
 	"github.com/gosuda/dsquid-agent/internal/theme"
@@ -37,6 +39,7 @@ const guiSampleRehearsalICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\
 type UI struct {
 	store      *store.Store
 	dalgona    *dalgona.Adapter
+	pluginHost *plugins.Host
 	auth       protocol.AuthContext
 	snap       store.Snapshot
 	mode       theme.Mode
@@ -51,6 +54,7 @@ type UI struct {
 	invBtns        [4]widget.Clickable
 	themeBtn       widget.Clickable
 	quietBtn       widget.Clickable
+	groundBtn      widget.Clickable
 	restBtn        widget.Clickable
 	stopBtn        widget.Clickable
 	focusBtn       widget.Clickable
@@ -58,11 +62,15 @@ type UI struct {
 	lateBtn        widget.Clickable
 	changedBtn     widget.Clickable
 	acceptPropBtn  widget.Clickable
+	wasiPacingBtn  widget.Clickable
 	captureSaveBtn widget.Clickable
 	askSubmitBtn   widget.Clickable
 	icsImportBtn   widget.Clickable
 	icsUndoBtn     widget.Clickable
 	busyExportBtn  widget.Clickable
+	bundleBtn      widget.Clickable
+	erasureBtn     widget.Clickable
+	matrixBtn      widget.Clickable
 
 	captureEditor widget.Editor
 	askEditor     widget.Editor
@@ -72,7 +80,11 @@ type UI struct {
 
 	lastReply     *dalgona.TurnResponse
 	lastBatchID   string
+	wasiSummary   string
 	exportSummary string
+	bundleSummary string
+	erasureStatus string
+	showMatrix    bool
 	statusText    string
 }
 
@@ -94,9 +106,13 @@ func NewUI(st *store.Store, dal *dalgona.Adapter, mode theme.Mode) *UI {
 	}
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
+	ph := plugins.NewHost(2)
+	_ = plugins.InstallBundledGentlePacingPlugin(ph, "", 1)
+
 	ui := &UI{
 		store:      st,
 		dalgona:    dal,
+		pluginHost: ph,
 		auth:       protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: st.ActiveEpoch(), LocalOwner: true},
 		mode:       mode,
 		pal:        theme.ForMode(mode),
@@ -137,10 +153,9 @@ func (ui *UI) refresh() {
 func (ui *UI) Layout(gtx layout.Context) layout.Dimensions {
 	ui.processInteractions(gtx)
 
-	// Fill calm warm canvas ground
 	paint.Fill(gtx.Ops, theme.MustNRGBA(ui.pal.Canvas))
 
-	return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(ui.layoutTopBar),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
@@ -209,6 +224,9 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 		}
 		ui.refresh()
 	}
+	if ui.groundBtn.Clicked(gtx) {
+		ui.runPauseAndGround()
+	}
 	if ui.restBtn.Clicked(gtx) {
 		if ui.snap.SupportPlayback != nil && ui.snap.SupportPlayback.Active {
 			ui.store.Support().Stop()
@@ -240,6 +258,9 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 	}
 	if ui.changedBtn.Clicked(gtx) {
 		ui.dispatchDisruption(planning.DisruptionSomethingChanged)
+	}
+	if ui.wasiPacingBtn.Clicked(gtx) {
+		ui.runWASIPacingProposal()
 	}
 	if ui.acceptPropBtn.Clicked(gtx) && ui.snap.LatestProposal != nil {
 		cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"plan.accept","target":{"kind":"plan","id":%q},"precondition":{"kind":"revision","revision":0},"payload":{"proposal_id":%q}}`,
@@ -276,6 +297,15 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 	if ui.busyExportBtn.Clicked(gtx) {
 		ui.runBusyExportPreview()
 	}
+	if ui.bundleBtn.Clicked(gtx) {
+		ui.runBundleIssuePreview()
+	}
+	if ui.erasureBtn.Clicked(gtx) {
+		ui.runScopedErasurePreview()
+	}
+	if ui.matrixBtn.Clicked(gtx) {
+		ui.showMatrix = !ui.showMatrix
+	}
 	for i := 0; i < len(ui.snap.Tasks) && i < len(ui.taskToggleBtn); i++ {
 		if ui.taskToggleBtn[i].Clicked(gtx) {
 			tk := ui.snap.Tasks[i]
@@ -299,6 +329,94 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 			ui.refresh()
 			ui.statusText = "Forgot remembered fact and tombstoned ciphertext immediately."
 		}
+	}
+}
+
+func (ui *UI) runPauseAndGround() {
+	if ui.snap.ActiveFocus == nil {
+		_, _ = ui.store.Support().Start(uuid.NewString(), "pack.silent-rest.v1")
+		ui.refresh()
+		ui.statusText = "Entered Quiet Rest directly (no active focus timer running)."
+		return
+	}
+	af := ui.snap.ActiveFocus
+	_, _, err := ui.store.Focus().PauseAndGround(af.ID, af.Revision, ui.store.Support(), uuid.NewString(), "pack.silent-rest.v1")
+	ui.refresh()
+	if err != nil {
+		ui.statusText = "Focus paused safely; support playback skipped (" + err.Error() + ")."
+		return
+	}
+	ui.statusText = "Pause & Ground active: Mindful paused first, reviewed Quiet Rest entered (MND-014)."
+}
+
+func (ui *UI) runWASIPacingProposal() {
+	if len(ui.snap.Tasks) == 0 {
+		ui.statusText = "No tasks available for WASI pacing proposal."
+		return
+	}
+	tk := ui.snap.Tasks[0]
+	ph := plugins.NewHost(2)
+	_ = plugins.InstallBundledGentlePacingPlugin(ph, tk.ID, tk.Revision)
+	ui.pluginHost = ph
+
+	out, err := ui.pluginHost.InvokeProposal(
+		context.Background(),
+		plugins.BundledGentlePacingPackageID,
+		[]string{"tasks.read_selection", "plan.submit_proposal"},
+		plugins.InvocationRequest{
+			InvocationID: uuid.NewString(),
+			Operation:    "propose_pacing",
+			SchemaID:     "agenda.plugin.pacing.v1",
+			Tasks:        []plugins.SelectedTaskInput{{ID: tk.ID, Revision: tk.Revision, Title: tk.Title, MinMinutes: tk.MinMinutes}},
+		},
+		map[string]int64{tk.ID: tk.Revision},
+	)
+	if err != nil {
+		ui.statusText = "WASI plugin refused: " + err.Error()
+		return
+	}
+	ui.wasiSummary = out.Summary
+	if len(out.Placements) > 0 {
+		ui.wasiSummary += " — " + out.Placements[0].Reason
+	}
+	ui.surfaceIdx = 2
+	ui.statusText = "Executed sandboxed WASI preview1 pacing plugin (0 host FS/env/socket handles)."
+}
+
+func (ui *UI) runBundleIssuePreview() {
+	bnd, err := ui.store.Notify().IssueScheduleBundle(
+		"gui-bnd-"+uuid.NewString()[:8],
+		"linux-host",
+		ui.store.ActiveEpoch(),
+		1,
+		1,
+		notify.MaxBundleCoverageDays,
+		ui.store.EpochHMACKey(),
+		time.Now().UTC(),
+	)
+	if err == nil {
+		ui.bundleSummary = fmt.Sprintf(
+			"7-Day Android Schedule Bundle %s · Epoch %d · Valid until %s · HMAC %s… (Medical alarm: false)",
+			bnd.BundleID, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
+		)
+		ui.statusText = "Issued 7-day HMAC-SHA-256 paired Android reminder bundle (NOT-011)."
+	}
+}
+
+func (ui *UI) runScopedErasurePreview() {
+	rec, err := ui.store.ExecuteScopedErasure(
+		"gui-conv-erase",
+		[]protocol.Target{{Kind: "conversation", ID: "gui-thread-demo"}},
+		false,
+		false,
+	)
+	ui.refresh()
+	if err == nil {
+		ui.erasureStatus = fmt.Sprintf(
+			"Erasure Gen %d · Phase: %s · Local purged: %v · Paired phone: %s · Artifacts kept with source_changed: %d",
+			rec.ErasureGeneration, rec.Phase, rec.LocalCompleted, rec.PairedDeviceStatus, len(rec.MarkedSourceChangedArts),
+		)
+		ui.statusText = "Completed scoped conversation erasure (accepted Library artifacts preserved)."
 	}
 }
 
@@ -337,7 +455,6 @@ func (ui *UI) submitCapture() {
 		ui.refresh()
 		ui.statusText = fmt.Sprintf("Captured %q [accepted_by_owner · rev 0].", txt)
 	} else if rep.Error != nil {
-		// UX-015: Never clear user text on error!
 		ui.statusText = fmt.Sprintf("Capture not saved (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
@@ -385,13 +502,15 @@ func (ui *UI) layoutTopBar(gtx layout.Context) layout.Dimensions {
 				)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				focusLabel := "Mindful: Start 25m"
+				focusLabel := "Mindful: 25m"
 				if ui.snap.ActiveFocus != nil {
 					focusLabel = fmt.Sprintf("Mindful: %s", ui.snap.ActiveFocus.State)
 				}
 				quietLabel := "Quiet: " + string(ui.snap.QuietPolicy.Scope)
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(ui.touchButton(&ui.focusBtn, focusLabel, theme.MustNRGBA(ui.pal.Accent), theme.MustNRGBA(ui.pal.Surface))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.groundBtn, "Pause & Ground", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(ui.touchButton(&ui.restBtn, "Quiet Rest", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
@@ -445,7 +564,7 @@ func (ui *UI) layoutMainSurface(gtx layout.Context) layout.Dimensions {
 func (ui *UI) layoutToday(gtx layout.Context) layout.Dimensions {
 	return ui.surfaceCard(gtx, theme.MustNRGBA(ui.pal.Surface), func(gtx layout.Context) layout.Dimensions {
 		children := make([]layout.FlexChild, 0, 16)
-		children = append(children, layout.Rigid(ui.sectionTitle("Today · Chosen Next Action, Transitions & Protected Recovery")))
+		children = append(children, layout.Rigid(ui.sectionTitle("TODAY · CHOSEN NEXT ACTION, TRANSITIONS & PROTECTED RECOVERY")))
 
 		if ui.snap.SupportPlayback != nil && ui.snap.SupportPlayback.Active {
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -482,7 +601,7 @@ func (ui *UI) layoutToday(gtx layout.Context) layout.Dimensions {
 		}
 
 		children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout))
-		children = append(children, layout.Rigid(ui.sectionTitle("Schedule Commitments & Private Buffers (Open Time Is Never Debt)")))
+		children = append(children, layout.Rigid(ui.sectionTitle("SCHEDULE COMMITMENTS & PRIVATE BUFFERS (OPEN TIME IS NEVER DEBT)")))
 		for _, ev := range ui.snap.Events {
 			line := fmt.Sprintf("● Appointment  %s  (%s · %s)", ev.Title, ev.Source, ev.SourceState)
 			children = append(children, layout.Rigid(ui.bodyLine(line, ui.pal.Ink)))
@@ -506,7 +625,7 @@ func (ui *UI) layoutConversations(gtx layout.Context) layout.Dimensions {
 			replyBody = fmt.Sprintf("[%s · Trace %s]\n%s", ui.lastReply.Involvement, ui.lastReply.TraceUnitID, ui.lastReply.OutputText)
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(ui.sectionTitle("Conversations · Voluntary Assistance & Requested Involvement (PROD-018)")),
+			layout.Rigid(ui.sectionTitle("CONVERSATIONS · VOLUNTARY ASSISTANCE & REQUESTED INVOLVEMENT (PROD-018)")),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(ui.involvePill(0, "Hint Only")),
@@ -535,7 +654,7 @@ func (ui *UI) layoutConversations(gtx layout.Context) layout.Dimensions {
 func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 	return ui.surfaceCard(gtx, theme.MustNRGBA(ui.pal.Surface), func(gtx layout.Context) layout.Dimensions {
 		children := []layout.FlexChild{
-			layout.Rigid(ui.sectionTitle("Plans · Drag-Free List, Day, Week & Month Schedule + Goals")),
+			layout.Rigid(ui.sectionTitle("PLANS · DRAG-FREE LIST, DAY, WEEK & MONTH SCHEDULE + WASI PACING")),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(ui.planViewPill(0)),
@@ -545,9 +664,18 @@ func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 					layout.Rigid(ui.planViewPill(2)),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(ui.planViewPill(3)),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.wasiPacingBtn, "Run WASI Pacing Heuristic", theme.MustNRGBA(ui.pal.AccentSoft), theme.MustNRGBA(ui.pal.Ink))),
 				)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		}
+
+		if ui.wasiSummary != "" {
+			children = append(children,
+				layout.Rigid(ui.bodyLine("WASI Preview1 Proposal (inert until accepted): "+ui.wasiSummary, ui.pal.Accent)),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			)
 		}
 
 		if ui.snap.LatestProposal != nil {
@@ -570,20 +698,30 @@ func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 	return ui.surfaceCard(gtx, theme.MustNRGBA(ui.pal.Surface), func(gtx layout.Context) layout.Dimensions {
 		children := []layout.FlexChild{
-			layout.Rigid(ui.sectionTitle("Library · Durable Briefs, iCalendar Migration & What Agenda Remembers")),
+			layout.Rigid(ui.sectionTitle("LIBRARY · DURABLE BRIEFS, ICALENDAR MIGRATION & PRIVACY BOUNDARIES")),
 		}
 		for _, a := range ui.snap.Artifacts {
+			tag := a.Kind
+			if a.SourceChanged {
+				tag += " · source_changed"
+			}
 			children = append(children, layout.Rigid(ui.bodyLine(
-				fmt.Sprintf("■ [%s] %s — %s", a.Kind, a.Title, a.Body), ui.pal.Ink)))
+				fmt.Sprintf("■ [%s] %s — %s", tag, a.Title, a.Body), ui.pal.Ink)))
 		}
 		children = append(children,
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
-			layout.Rigid(ui.sectionTitle("iCalendar (.ics) Migration & Portable Exit (CAL-017, CAL-018, UX-011, PRV-019)")),
+			layout.Rigid(ui.sectionTitle("ICALENDAR (.ICS) MIGRATION, PAIRED BUNDLE & SCOPED ERASURE")),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				row := []layout.FlexChild{
 					layout.Rigid(ui.touchButton(&ui.icsImportBtn, "Import .ics Rehearsal", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(ui.touchButton(&ui.busyExportBtn, "Preview Sanitized Busy Export", theme.MustNRGBA(ui.pal.Accent), theme.MustNRGBA(ui.pal.Surface))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.bundleBtn, "Issue 7-Day Android Bundle", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.erasureBtn, "Scoped Erasure (Chat)", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.matrixBtn, "Compatibility Matrix", theme.MustNRGBA(ui.pal.AccentSoft), theme.MustNRGBA(ui.pal.Ink))),
 				}
 				if ui.lastBatchID != "" {
 					row = append(row,
@@ -596,6 +734,20 @@ func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 		)
 		if ui.exportSummary != "" {
 			children = append(children, layout.Rigid(ui.bodyLine(ui.exportSummary, ui.pal.SecondaryInk)))
+		}
+		if ui.bundleSummary != "" {
+			children = append(children, layout.Rigid(ui.bodyLine(ui.bundleSummary, ui.pal.SecondaryInk)))
+		}
+		if ui.erasureStatus != "" {
+			children = append(children, layout.Rigid(ui.bodyLine(ui.erasureStatus, ui.pal.SecondaryInk)))
+		}
+		if ui.showMatrix {
+			for _, row := range calendar.PublishedCompatibilityMatrix() {
+				children = append(children, layout.Rigid(ui.bodyLine(
+					fmt.Sprintf("Matrix · %s — Native: %s | Google: %s", row.Workflow, row.NativeCalendar, row.GoogleCalendar),
+					ui.pal.SecondaryInk,
+				)))
+			}
 		}
 		children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
 		for i, mem := range ui.snap.Memories {
@@ -613,7 +765,8 @@ func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 }
 
 func (ui *UI) layoutFooterStatus(gtx layout.Context) layout.Dimensions {
-	lbl := material.Caption(ui.matTheme, ui.statusText+"  │  "+ui.snap.AIStatus)
+	lbl := material.Caption(ui.matTheme, fmt.Sprintf("%s  │  Epoch %d · Gen %d  │  %s",
+		ui.statusText, ui.snap.OwnerEpoch, ui.snap.ErasureGeneration, ui.snap.AIStatus))
 	lbl.Color = theme.MustNRGBA(ui.pal.SecondaryInk)
 	return lbl.Layout(gtx)
 }
@@ -651,7 +804,7 @@ func (ui *UI) involvePill(idx int, title string) layout.Widget {
 	return ui.touchButton(&ui.invBtns[idx], title, bg, fg)
 }
 
-// touchButton enforces >= 44x44dp minimum accessible touch targets (TASTE.md, UX-014).
+// touchButton enforces >= 44x44dp minimum accessible touch targets (UX-014).
 func (ui *UI) touchButton(clk *widget.Clickable, label string, bg, fg color.NRGBA) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		minPx := gtx.Dp(unit.Dp(theme.MinTouchTargetDp))
@@ -671,24 +824,34 @@ func (ui *UI) touchButton(clk *widget.Clickable, label string, bg, fg color.NRGB
 }
 
 func (ui *UI) surfaceCard(gtx layout.Context, bg color.NRGBA, w layout.Widget) layout.Dimensions {
+	borderCol := theme.MustNRGBA(ui.pal.Border)
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			rr := gtx.Dp(unit.Dp(12))
-			rect := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, rr)
-			paint.FillShape(gtx.Ops, bg, rect.Op(gtx.Ops))
+			outer := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, rr)
+			paint.FillShape(gtx.Ops, borderCol, outer.Op(gtx.Ops))
+			insetPx := gtx.Dp(unit.Dp(1))
+			innerRect := image.Rect(
+				insetPx,
+				insetPx,
+				max(insetPx, gtx.Constraints.Min.X-insetPx),
+				max(insetPx, gtx.Constraints.Min.Y-insetPx),
+			)
+			inner := clip.UniformRRect(innerRect, max(0, rr-insetPx))
+			paint.FillShape(gtx.Ops, bg, inner.Op(gtx.Ops))
 			return layout.Dimensions{Size: gtx.Constraints.Min}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(16)).Layout(gtx, w)
+			return layout.UniformInset(unit.Dp(20)).Layout(gtx, w)
 		}),
 	)
 }
 
 func (ui *UI) sectionTitle(s string) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
-		h := material.Subtitle1(ui.matTheme, s)
+		h := material.Subtitle2(ui.matTheme, s)
 		h.Color = theme.MustNRGBA(ui.pal.Accent)
-		return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, h.Layout)
+		return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, h.Layout)
 	}
 }
 
