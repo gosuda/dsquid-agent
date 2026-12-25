@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { App } from './App';
 import { CommandEnvelopeSchema, validateCaptureTitle, validatePublicResearchUrl } from './lib/wire';
 import * as v from 'valibot';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
   it('keeps the 4 invariant destinations (Today, Conversations, Plans, Library) across density changes and keyboard arrow navigation (UX-001, UX-A01)', () => {
@@ -46,6 +50,99 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     fireEvent.click(screen.getByRole('button', { name: /Make today smaller/i }));
     expect(screen.getByText(/Reviewable Replan Delta/i)).toBeInTheDocument();
     expect(screen.getByText(/Protected recovery break kept untouched/i)).toBeInTheDocument();
+  });
+
+  it('saves a concrete resumption checkpoint breadcrumb in Today before stepping away (PROD-009, UX-004)', () => {
+    render(<App />);
+    const cpInput = screen.getByPlaceholderText(/Leave one concrete next step/i);
+    fireEvent.change(cpInput, { target: { value: 'Reopen row 3 of compatibility table' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Checkpoint' }));
+    expect(screen.getByText(/Reopen row 3 of compatibility table/i)).toBeInTheDocument();
+  });
+
+  it('pairs with the local encrypted Go host, hydrates /api/v1/snapshot, and dispatches Valibot-validated CommandEnvelope mutations (ARC-010, API-002)', async () => {
+    const dispatchedEnvelopes: unknown[] = [];
+    let hostTasks = [
+      {
+        id: '30000000-0000-4000-8000-000000000077',
+        revision: 0,
+        title: 'Live Encrypted Host Task',
+        state: 'ready',
+        archived: false,
+      },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('Authorization')).toBe('Bearer test-owner-token-256');
+
+      if (url.endsWith('/api/v1/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            owner_epoch: 2,
+            erasure_generation: 3,
+            tasks: hostTasks,
+            goals: [],
+            events: [],
+            blocks: [],
+            checkpoints: [],
+            artifacts: [],
+            memories: [],
+            ai_status: 'Manual Core Active',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.endsWith('/api/v1/commands')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        expect(v.safeParse(CommandEnvelopeSchema, body).success).toBe(true);
+        dispatchedEnvelopes.push(body);
+        const payload = body.payload as { title?: string };
+        hostTasks = [
+          {
+            id: (body.target as { id: string }).id,
+            revision: 0,
+            title: payload.title ?? 'Captured',
+            state: 'inbox',
+            archived: false,
+          },
+          ...hostTasks,
+        ];
+        return new Response(
+          JSON.stringify({
+            schema_version: '1',
+            command_id: body.command_id,
+            outcome: 'committed',
+            committed_revision: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Host: Offline Core/i }));
+    const tokenInput = screen.getByLabelText(/Local Owner Bearer Token/i);
+    fireEvent.change(tokenInput, { target: { value: 'test-owner-token-256' } });
+    fireEvent.click(screen.getByRole('button', { name: /Connect & Hydrate Snapshot/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Live Encrypted Host Task')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Host: Live Encrypted Store/i })).toBeInTheDocument();
+
+    const captureBox = screen.getByRole('textbox', { name: /^Direct Capture$/i });
+    fireEvent.change(captureBox, { target: { value: 'Full-stack Valibot Command' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Capture/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Full-stack Valibot Command')).toBeInTheDocument();
+    });
+    expect(dispatchedEnvelopes.length).toBe(1);
   });
 
   it('moves focus into WAI-ARIA dialogs on open, closes via window Escape, and restores focus to the trigger button (UX-014)', () => {
