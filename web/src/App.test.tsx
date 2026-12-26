@@ -294,4 +294,346 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     };
     expect(v.safeParse(CommandEnvelopeSchema, forged).success).toBe(false);
   });
+
+  it('synchronizes event.rsvp, goal.transition, quiet.set, focus.start/stop, bounded assist, ICS import/undo/export, and watermarked backup restore with the live Go host (CAL-007, CAL-017, PRV-017, UX-009, MND-012)', async () => {
+    const dispatchedOps: string[] = [];
+    const hitPaths: string[] = [];
+    let currentAttendeeStatus = 'accepted';
+    let currentGoalState: 'active' | 'retired' = 'active';
+    let importedEventPresent = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const parsed = new URL(url);
+      hitPaths.push(parsed.pathname + parsed.search);
+
+      if (parsed.pathname === '/api/v1/snapshot') {
+        const events = [
+          {
+            id: '40000000-0000-4000-8000-000000000001',
+            revision: currentAttendeeStatus === 'accepted' ? 0 : 1,
+            calendar_id: 'cal-primary',
+            title: 'Live Studio Invite',
+            start_at: '2026-12-25T14:00:00+09:00',
+            end_at: '2026-12-25T15:00:00+09:00',
+            zone: 'Asia/Seoul',
+            availability: 'busy',
+            visibility: 'default',
+            organizer_self: false,
+            source: 'google_calendar',
+            source_state: 'provider_synced',
+            attendee_status: currentAttendeeStatus,
+          },
+        ];
+        if (importedEventPresent) {
+          events.push({
+            id: '40000000-0000-4000-8000-000000000099',
+            revision: 0,
+            calendar_id: 'cal-imported',
+            title: 'Imported Live Event',
+            start_at: '2026-12-26T10:00:00+09:00',
+            end_at: '2026-12-26T11:00:00+09:00',
+            zone: 'Asia/Seoul',
+            availability: 'busy',
+            visibility: 'default',
+            organizer_self: true,
+            source: 'native',
+            source_state: 'native_confirmed',
+            attendee_status: 'accepted',
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            owner_epoch: 1,
+            erasure_generation: 1,
+            tasks: [],
+            goals: [
+              {
+                id: '60000000-0000-4000-8000-000000000001',
+                revision: currentGoalState === 'active' ? 0 : 1,
+                title: 'Live Calm Ownership Goal',
+                definition_of_enough: 'Zero lock-in',
+                state: currentGoalState,
+                review_date: '2027-01-15',
+              },
+            ],
+            events,
+            blocks: [],
+            checkpoints: [],
+            artifacts: [],
+            memories: [],
+            quiet_policy: { scope: 'none' },
+            ai_status: 'Manual Core Active',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/commands') {
+        const env = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        expect(v.safeParse(CommandEnvelopeSchema, env).success).toBe(true);
+        const op = String(env.operation ?? '');
+        dispatchedOps.push(op);
+        if (op === 'event.rsvp') {
+          currentAttendeeStatus = String((env.payload as { status: string }).status);
+        } else if (op === 'goal.transition') {
+          currentGoalState = (env.payload as { state: 'active' | 'retired' }).state;
+        }
+        return new Response(
+          JSON.stringify({
+            schema_version: '1',
+            command_id: env.command_id,
+            outcome: 'committed',
+            committed_revision: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/assist') {
+        return new Response(
+          JSON.stringify({
+            involvement: 'hint',
+            output_text: 'Live Dalgona bounded hint output',
+            checkable_basis: ['Literal prompt only'],
+            execution_granted: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/schedule/import-preview') {
+        return new Response(
+          JSON.stringify({
+            preview_id: 'prev-live-1',
+            import_source_id: 'web-ics-import',
+            source_digest: 'sha256-live-1',
+            mapped_count: 1,
+            duplicate_count: 0,
+            entries: [
+              {
+                uid: 'live-uid-1',
+                component: 'VEVENT',
+                title: 'Imported Live Event',
+                status: 'mapped',
+                suppressed_effects: ['VALARM suppressed'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/schedule/import-commit') {
+        importedEventPresent = true;
+        return new Response(
+          JSON.stringify({
+            batch_id: 'batch-live-1',
+            preview_id: 'prev-live-1',
+            created_task_ids: [],
+            created_event_ids: ['40000000-0000-4000-8000-000000000099'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/schedule/import-undo') {
+        importedEventPresent = false;
+        return new Response(
+          JSON.stringify({ undone: true, batch_id: 'batch-live-1' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/schedule/export.ics') {
+        return new Response(
+          JSON.stringify({
+            ics_content: 'BEGIN:VCALENDAR\nSUMMARY:Busy\nEND:VCALENDAR',
+            fidelity_report: {
+              exported_events: 1,
+              excluded_private_prep_count: 1,
+              excluded_recovery_block_count: 1,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/backups/export') {
+        return new Response(
+          JSON.stringify({
+            backup_id: 'bkp-live-1',
+            owner_epoch: 1,
+            erasure_watermark: 1,
+            created_at: '2026-12-26T00:00:00Z',
+            expires_at: '2027-01-09T00:00:00Z',
+            encrypted_snapshot: 'YWdlbmRhLWVuY3J5cHRlZA==',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/backups/verify') {
+        return new Response(
+          JSON.stringify({
+            backup_id: 'bkp-live-1',
+            owner_epoch: 1,
+            erasure_watermark: 1,
+            restored_aggregates: 4,
+            skipped_fenced_targets: 0,
+            quarantined_outbox_count: 1,
+            restored_at: '2026-12-26T00:01:00Z',
+            rehearsal_only: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/backups/restore') {
+        return new Response(
+          JSON.stringify({
+            backup_id: 'bkp-live-1',
+            owner_epoch: 1,
+            erasure_watermark: 1,
+            restored_aggregates: 4,
+            skipped_fenced_targets: 0,
+            quarantined_outbox_count: 1,
+            restored_at: '2026-12-26T00:01:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Host: Offline Core/i }));
+    fireEvent.change(screen.getByLabelText(/Local Host Base URL/i), {
+      target: { value: 'http://127.0.0.1:8480' },
+    });
+    fireEvent.change(screen.getByLabelText(/Local Owner Bearer Token/i), {
+      target: { value: 'test-token-live' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Connect & Hydrate Snapshot/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Live Studio Invite/i)).toBeInTheDocument();
+    });
+
+    // 1. Live event.rsvp (attendee_status wire normalization + zero-reason decline)
+    fireEvent.change(screen.getByLabelText(/Attendee RSVP for Live Studio Invite/i), {
+      target: { value: 'declined' },
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/RSVP: declined/i)).toBeInTheDocument();
+    });
+
+    // 2. Live Mindful focus.start -> toolbar Pause (focus.pause) -> check-in Continue (focus.resume)
+    //    -> ordered Pause & Ground (focus.pause BEFORE support.start) -> Return to Workspace (support.stop)
+    //    -> Quiet boundary (quiet.set) -> unconditional Stop (focus.stop)
+    fireEvent.click(screen.getByRole('button', { name: 'Mindful (25m)' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.start');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Pause Mindful' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.pause');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.resume');
+    });
+    const pauseIdxBeforeGround = dispatchedOps.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Pause & Ground' }));
+    await waitFor(() => {
+      expect(dispatchedOps.slice(pauseIdxBeforeGround)).toEqual(['focus.pause', 'support.start']);
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Return to Workspace/i }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('support.stop');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Quiet: Off' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+
+    // 3. Live /api/v1/assist in Conversations
+    fireEvent.click(screen.getByRole('tab', { name: 'Conversations' }));
+    fireEvent.change(screen.getByLabelText(/Ask Agenda/i), {
+      target: { value: 'Help me start small' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Run Bounded Turn/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Live Dalgona bounded hint output')).toBeInTheDocument();
+    });
+
+    // 4. Live goal.transition in Plans
+    fireEvent.click(screen.getByRole('tab', { name: 'Plans' }));
+    fireEvent.click(screen.getByRole('button', { name: /Retire Goal/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Reactivate Goal/i })).toBeInTheDocument();
+    });
+
+    // 5. Live ICS preview -> commit -> undo -> sanitized Busy export + Watermarked Backup in Library
+    fireEvent.click(screen.getByRole('tab', { name: 'Library' }));
+    fireEvent.click(screen.getByRole('button', { name: /Preview \.ics Import/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/VALARM suppressed/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Commit Local Import/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Undo Import Batch/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Undo Import Batch/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Undo Import Batch/i })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Preview Sanitized Busy Export/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Sanitized export preview').textContent).toContain('Exported events as Busy: 1');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Verify Watermarked Backup/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Watermarked Backup bkp-live-1/i)).toBeInTheDocument();
+    });
+
+    expect(dispatchedOps).toContain('event.rsvp');
+    expect(dispatchedOps).toContain('focus.start');
+    expect(dispatchedOps).toContain('focus.pause');
+    expect(dispatchedOps).toContain('focus.resume');
+    expect(dispatchedOps).toContain('support.start');
+    expect(dispatchedOps).toContain('support.stop');
+    expect(dispatchedOps).toContain('quiet.set');
+    expect(dispatchedOps).toContain('focus.stop');
+    expect(dispatchedOps).toContain('goal.transition');
+    expect(hitPaths).toContain('/api/v1/assist');
+    expect(hitPaths).toContain('/api/v1/schedule/import-preview');
+    expect(hitPaths).toContain('/api/v1/schedule/import-commit');
+    expect(hitPaths).toContain('/api/v1/schedule/import-undo');
+    expect(hitPaths).toContain('/api/v1/schedule/export.ics?busy_only=1');
+    expect(hitPaths).toContain('/api/v1/backups/export');
+    expect(hitPaths).toContain('/api/v1/backups/verify');
+  });
+
+  it('normalizes middleware HTTP 401/413 command error envelopes in AgendaHostClient.dispatchCommand', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 'authority_denied', message: 'missing or invalid owner bearer token' },
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const { AgendaHostClient } = await import('./lib/client');
+    const client = new AgendaHostClient('http://127.0.0.1:8480', 'stale-token');
+    const rep = await client.dispatchCommand(
+      'quiet.set',
+      { kind: 'quiet_policy', id: '30000000-0000-4000-8000-000000000099' },
+      { kind: 'absent' },
+      { scope: 'focus', duration_minutes: 30 },
+    );
+    expect(rep.outcome).toBe('rejected');
+    expect(rep.error?.code).toBe('authority_denied');
+  });
 });

@@ -37,6 +37,24 @@ export interface HostMemoryWire {
   source: string;
 }
 
+export interface HostFocusWire {
+  id: string;
+  revision: number;
+  state: 'running' | 'paused' | 'stopped' | 'completed';
+  duration_seconds: number;
+}
+
+export interface HostQuietPolicyWire {
+  scope: 'none' | 'focus' | 'optional' | 'all';
+  remote_status?: string;
+}
+
+export interface HostSupportPlaybackWire {
+  session_id: string;
+  pack_id: string;
+  active: boolean;
+}
+
 export interface HostSnapshotWire {
   owner_epoch: number;
   erasure_generation: number;
@@ -48,6 +66,9 @@ export interface HostSnapshotWire {
   artifacts: HostArtifactWire[];
   memories: HostMemoryWire[];
   latest_proposal?: ReplanProposalRecord;
+  active_focus?: HostFocusWire;
+  support_playback?: HostSupportPlaybackWire;
+  quiet_policy?: HostQuietPolicyWire;
   ai_status: string;
 }
 
@@ -57,11 +78,72 @@ export interface HostCommandReply {
   outcome: 'committed' | 'rejected' | 'pending_owner' | 'receipt_body_erased';
   receipt_id?: string;
   committed_revision?: number;
+  fence_applied?: boolean;
   error?: {
     code: string;
     message: string;
     field?: string;
   };
+}
+
+export interface HostAssistReply {
+  involvement: InvolvementMode;
+  output_text: string;
+  checkable_basis?: string[];
+  unresolved?: string[];
+  trace_unit_id?: string;
+  execution_granted: boolean;
+}
+
+export interface HostICSImportPreviewWire {
+  preview_id: string;
+  import_source_id: string;
+  source_digest: string;
+  mapped_count: number;
+  duplicate_count: number;
+  entries: Array<{
+    uid: string;
+    component: string;
+    title: string;
+    status: string;
+    suppressed_effects?: string[];
+  }>;
+}
+
+export interface HostICSImportBatchWire {
+  batch_id: string;
+  preview_id: string;
+  created_task_ids: string[];
+  created_event_ids: string[];
+}
+
+export interface HostICSExportWire {
+  ics_content: string;
+  fidelity_report: {
+    exported_events: number;
+    excluded_private_prep_count: number;
+    excluded_recovery_block_count: number;
+  };
+}
+
+export interface HostManagedBackupWire {
+  backup_id: string;
+  owner_epoch: number;
+  erasure_watermark: number;
+  created_at: string;
+  expires_at: string;
+  encrypted_snapshot: string;
+}
+
+export interface HostBackupRestoreReceiptWire {
+  backup_id: string;
+  owner_epoch: number;
+  erasure_watermark: number;
+  restored_aggregates: number;
+  skipped_fenced_targets: number;
+  quarantined_outbox_count: number;
+  restored_at: string;
+  rehearsal_only?: boolean;
 }
 
 // Restricts optional custom Go host base URLs to same-origin or loopback addresses
@@ -159,7 +241,45 @@ export class AgendaHostClient {
       headers: this.headers(),
       body: JSON.stringify(envelope),
     });
-    return (await res.json()) as HostCommandReply;
+    let raw: unknown;
+    try {
+      raw = await res.json();
+    } catch {
+      throw new Error(`Command endpoint returned non-JSON HTTP ${res.status}`);
+    }
+    const data = (raw ?? {}) as Partial<HostCommandReply> & {
+      error?: { code?: string; message?: string; field?: string };
+    };
+    if (
+      data.outcome === 'committed' ||
+      data.outcome === 'rejected' ||
+      data.outcome === 'pending_owner' ||
+      data.outcome === 'receipt_body_erased'
+    ) {
+      return data as HostCommandReply;
+    }
+    return {
+      schema_version: '1',
+      command_id: envelope.command_id,
+      outcome: 'rejected',
+      error: {
+        code: data.error?.code ?? `http_${res.status}`,
+        message: data.error?.message ?? `Host rejected command with HTTP ${res.status}`,
+        field: data.error?.field,
+      },
+    };
+  }
+
+  async askBounded(prompt: string, involvement: InvolvementMode): Promise<HostAssistReply> {
+    const res = await fetch(`${this.baseUrl}/api/v1/assist`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ prompt, involvement }),
+    });
+    if (!res.ok) {
+      throw new Error(`Assist broker returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostAssistReply;
   }
 
   async invokeWASIPacing(): Promise<{
@@ -213,6 +333,95 @@ export class AgendaHostClient {
       throw new Error(`Research broker returned HTTP ${res.status}`);
     }
     return (await res.json()) as HostArtifactWire;
+  }
+
+  async previewICSImport(importSourceId: string, icsContent: string): Promise<HostICSImportPreviewWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-preview`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        import_source_id: importSourceId,
+        ics_content: icsContent,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import preview returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSImportPreviewWire;
+  }
+
+  async commitICSImport(previewId: string, sourceDigest: string): Promise<HostICSImportBatchWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-commit`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        preview_id: previewId,
+        source_digest: sourceDigest,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import commit returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSImportBatchWire;
+  }
+
+  async undoICSImport(batchId: string): Promise<{ undone: boolean; batch_id: string }> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-undo`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ batch_id: batchId }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import undo returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as { undone: boolean; batch_id: string };
+  }
+
+  async exportSanitizedICS(busyOnly = true): Promise<HostICSExportWire> {
+    const flag = busyOnly ? '1' : '0';
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/export.ics?busy_only=${flag}`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS export returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSExportWire;
+  }
+
+  async exportManagedBackup(): Promise<HostManagedBackupWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/export`, {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup export returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostManagedBackupWire;
+  }
+
+  async verifyManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/verify`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(backup),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup verification returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostBackupRestoreReceiptWire;
+  }
+
+  async restoreManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/restore`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(backup),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup restore returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostBackupRestoreReceiptWire;
   }
 
   async executeScopedErasure(params: {

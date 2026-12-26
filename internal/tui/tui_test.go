@@ -78,9 +78,32 @@ func TestTUIInvariantNavigationDensityDisruptionResearchCheckpointWASIAndErasure
 		t.Fatalf("expected WASI pacing proposal & preserved diagnostics in Plans view, got:\n%s", wasiRender)
 	}
 
-	// Boundary inspector ('b') + multi-phase scoped erasure ('E')
+	// Insert a self-organized event first to ensure 'y' skips OrganizerSelf=true and cycles the foreign invitation
+	selfOrgCmd := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000009901","idempotency_key":"20000000-0000-4000-8000-000000009901","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000009901"},"precondition":{"kind":"absent"},"payload":{"title":"Self-Organized Prep","start_at":"2026-12-25T08:00:00+09:00","end_at":"2026-12-25T08:30:00+09:00","zone":"Asia/Seoul","source":"native","organizer_self":true}}`
+	_ = st.Dispatch(m.auth, []byte(selfOrgCmd))
+	m.refreshSnapshot()
+
+	// Zero-reason Attendee RSVP ('y') cycles accepted -> tentative on foreign-organized invitation (CAL-007, PRV-006)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m = updated.(Model)
+	foundTentative := false
+	for _, ev := range m.snap.Events {
+		if !ev.OrganizerSelf && ev.AttendeeStatus == "tentative" {
+			foundTentative = true
+		}
+	}
+	if !foundTentative {
+		t.Fatalf("expected foreign-organized invitation RSVP cycled to tentative via 'y', got %+v", m.snap.Events)
+	}
+
+	// Boundary inspector ('b') + Watermarked Backup ('B') + multi-phase scoped erasure ('E')
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
 	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'B', Text: "B"})
+	m = updated.(Model)
+	if !strings.Contains(m.RenderString(), "Watermarked Backup") {
+		t.Fatalf("expected Watermarked Backup summary in Library after 'B', got:\n%s", m.RenderString())
+	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'E', Text: "E"})
 	m = updated.(Model)
 	boundaryRender := m.RenderString()

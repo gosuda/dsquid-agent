@@ -129,7 +129,7 @@ func loadAllOfKindTx[T any](s *Store, tx *sql.Tx, kind string) ([]T, error) {
 	return out, rows.Err()
 }
 
-// IsFreshEmptyWorkspace reports whether the vault has zero aggregate rows
+// IsFreshEmptyWorkspace reports whether the vault has zero domain aggregate rows
 // (including tombstones), zero erasure fences, and remains at initial epoch/generation 1.
 // Used by CLI/TUI/GUI entrypoints so synthetic demo seeding runs strictly on a
 // brand-new empty vault and never re-runs after user deletions or scoped erasures.
@@ -140,7 +140,7 @@ func (s *Store) IsFreshEmptyWorkspace() (bool, error) {
 		return false, nil
 	}
 	var aggCount, fenceCount int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM aggregates`).Scan(&aggCount); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM aggregates WHERE kind != 'quiet_policy'`).Scan(&aggCount); err != nil {
 		return false, domain.NewError(domain.ErrStorageUnavailable, err.Error())
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM erasure_fences`).Scan(&fenceCount); err != nil {
@@ -165,6 +165,10 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	return s.snapshotLockedTx(tx)
+}
+
+func (s *Store) snapshotLockedTx(tx *sql.Tx) (Snapshot, error) {
 	tasks, err := loadAllOfKindTx[domain.Task](s, tx, "task")
 	if err != nil {
 		return Snapshot{}, err
@@ -251,7 +255,7 @@ func (s *Store) SeedSyntheticDemo() {
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000002","idempotency_key":"20000000-0000-4000-8000-000000000002","operation":"task.ready","target":{"kind":"task","id":"30000000-0000-4000-8000-000000000001"},"precondition":{"kind":"revision","revision":0},"payload":{}}`,
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000003","idempotency_key":"20000000-0000-4000-8000-000000000003","operation":"task.create","target":{"kind":"task","id":"30000000-0000-4000-8000-000000000002"},"precondition":{"kind":"absent"},"payload":{"title":"Export iCalendar compatibility archive rehearsal","next_action":"Run dry-run export preview and check fidelity report","context":"Low friction","min_minutes":15,"max_minutes":30}}`,
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000004","idempotency_key":"20000000-0000-4000-8000-000000000004","operation":"task.create","target":{"kind":"task","id":"30000000-0000-4000-8000-000000000003"},"precondition":{"kind":"absent"},"payload":{"title":"Pick up warm desk lamp bulb on walk","next_action":"Check 2700K matte frosted bulb socket size","context":"Errand"}}`,
-		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000005","idempotency_key":"20000000-0000-4000-8000-000000000005","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000000001"},"precondition":{"kind":"absent"},"payload":{"title":"Design pairing with Seongsu studio","start_at":"2026-12-25T14:00:00+09:00","end_at":"2026-12-25T15:00:00+09:00","zone":"Asia/Seoul","location":"Online · Audio-only option agreed","private_prep_notes":"Keep camera optional; 15m quiet transition block before and 25m decompression after","source":"google_calendar"}}`,
+		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000005","idempotency_key":"20000000-0000-4000-8000-000000000005","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000000001"},"precondition":{"kind":"absent"},"payload":{"title":"Design pairing with Seongsu studio","start_at":"2026-12-25T14:00:00+09:00","end_at":"2026-12-25T15:00:00+09:00","zone":"Asia/Seoul","location":"Online · Audio-only option agreed","private_prep_notes":"Keep camera optional; 15m quiet transition block before and 25m decompression after","source":"google_calendar","organizer_self":false,"attendee_status":"accepted"}}`,
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000006","idempotency_key":"20000000-0000-4000-8000-000000000006","operation":"block.create","target":{"kind":"block","id":"50000000-0000-4000-8000-000000000001"},"precondition":{"kind":"absent"},"payload":{"title":"Accessibility checklist work block","role":"work","start_at":"2026-12-25T10:00:00+09:00","end_at":"2026-12-25T11:00:00+09:00","zone":"Asia/Seoul","flexible":true,"task_id":"30000000-0000-4000-8000-000000000001"}}`,
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000007","idempotency_key":"20000000-0000-4000-8000-000000000007","operation":"block.create","target":{"kind":"block","id":"50000000-0000-4000-8000-000000000002"},"precondition":{"kind":"absent"},"payload":{"title":"Prep & sensory transition before pairing","role":"preparation","start_at":"2026-12-25T13:45:00+09:00","end_at":"2026-12-25T14:00:00+09:00","zone":"Asia/Seoul","flexible":false,"pinned":true,"linked_event_id":"40000000-0000-4000-8000-000000000001"}}`,
 		`{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000000008","idempotency_key":"20000000-0000-4000-8000-000000000008","operation":"block.create","target":{"kind":"block","id":"50000000-0000-4000-8000-000000000003"},"precondition":{"kind":"absent"},"payload":{"title":"Protected post-meeting recovery & tea","role":"recovery","start_at":"2026-12-25T15:00:00+09:00","end_at":"2026-12-25T15:30:00+09:00","zone":"Asia/Seoul","flexible":false,"protected":true,"linked_event_id":"40000000-0000-4000-8000-000000000001"}}`,

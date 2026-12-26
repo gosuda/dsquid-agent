@@ -27,15 +27,16 @@ type PortableArchive struct {
 
 // ImportBatchReceipt records an undoable local import batch before external publication (DOM-013, CAL-017).
 type ImportBatchReceipt struct {
-	BatchID           string   `json:"batch_id"`
-	PreviewID         string   `json:"preview_id"`
-	ImportSourceID    string   `json:"import_source_id"`
-	CreatedTaskIDs    []string `json:"created_task_ids"`
-	CreatedEventIDs   []string `json:"created_event_ids"`
-	CreatedSourceKeys []string `json:"created_source_keys,omitempty"`
-	Published         bool     `json:"published"`
-	Undone            bool     `json:"undone"`
-	CommittedAt       string   `json:"committed_at"`
+	BatchID           string            `json:"batch_id"`
+	PreviewID         string            `json:"preview_id"`
+	ImportSourceID    string            `json:"import_source_id"`
+	CreatedTaskIDs    []string          `json:"created_task_ids"`
+	CreatedEventIDs   []string          `json:"created_event_ids"`
+	CreatedSourceKeys []string          `json:"created_source_keys,omitempty"`
+	SourceKeyTargets  map[string]string `json:"source_key_targets,omitempty"`
+	Published         bool              `json:"published"`
+	Undone            bool              `json:"undone"`
+	CommittedAt       string            `json:"committed_at"`
 }
 
 // BuildPortableArchive exports a complete, human-readable JSON + RFC 5545 .ics
@@ -134,6 +135,7 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 		CreatedTaskIDs:    make([]string, 0),
 		CreatedEventIDs:   make([]string, 0),
 		CreatedSourceKeys: make([]string, 0),
+		SourceKeyTargets:  make(map[string]string),
 		Published:         false,
 		Undone:            false,
 		CommittedAt:       now.Format(time.RFC3339),
@@ -169,6 +171,7 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 				return nil, err
 			}
 			batch.CreatedTaskIDs = append(batch.CreatedTaskIDs, tk.ID)
+			batch.SourceKeyTargets[entry.StableSourceKey] = "task:" + tk.ID
 		} else {
 			zone := entry.Zone
 			if zone == "" {
@@ -194,6 +197,7 @@ func (s *Store) CommitICSImport(auth protocol.AuthContext, previewID, expectedDi
 				return nil, err
 			}
 			batch.CreatedEventIDs = append(batch.CreatedEventIDs, ev.ID)
+			batch.SourceKeyTargets[entry.StableSourceKey] = "event:" + ev.ID
 		}
 		fingerprints[entry.StableSourceKey] = entry.Title + "|" + entry.StartValue + "|" + entry.EndValue
 		batch.CreatedSourceKeys = append(batch.CreatedSourceKeys, entry.StableSourceKey)

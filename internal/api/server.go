@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,7 +34,6 @@ type Server struct {
 	dalgona    *dalgona.Adapter
 	research   *dalgona.ResearchBroker
 	pluginHost *plugins.Host
-	bundleRev  atomic.Int64
 	ownerToken string
 	staticDir  string
 }
@@ -100,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/archive/export", s.requireAuth(s.handleArchiveExport))
 	mux.HandleFunc("POST /api/v1/erasure", s.requireAuth(s.handleErasure))
 	mux.HandleFunc("POST /api/v1/backups/export", s.requireAuth(s.handleBackupExport))
+	mux.HandleFunc("POST /api/v1/backups/verify", s.requireAuth(s.handleBackupVerify))
+	mux.HandleFunc("POST /api/v1/backups/restore", s.requireAuth(s.handleBackupRestore))
 	mux.HandleFunc("POST /api/v1/bundles/issue", s.requireAuth(s.handleBundleIssue))
 	mux.HandleFunc("GET /api/v1/plugins", s.requireAuth(s.handlePluginsList))
 	mux.HandleFunc("POST /api/v1/plugins/invoke", s.requireAuth(s.handlePluginInvoke))
@@ -130,11 +130,11 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 			protocol.OpTaskArchive, protocol.OpFocusStart, protocol.OpFocusPause,
 			protocol.OpFocusResume, protocol.OpFocusExtend, protocol.OpFocusStop,
 			protocol.OpSupportStart, protocol.OpSupportStop, protocol.OpQuietSet,
-			protocol.OpEventCreate, protocol.OpEventMove, protocol.OpBlockCreate,
-			protocol.OpBlockMove, protocol.OpBlockDelete, protocol.OpGoalCreate,
-			protocol.OpGoalTransition, protocol.OpPlanDisrupt, protocol.OpPlanAccept,
-			protocol.OpCheckpointSave, protocol.OpArtifactSave, protocol.OpMemorySave,
-			protocol.OpMemoryForget, protocol.OpPriorityReject,
+			protocol.OpEventCreate, protocol.OpEventMove, protocol.OpEventRSVP,
+			protocol.OpBlockCreate, protocol.OpBlockMove, protocol.OpBlockDelete,
+			protocol.OpGoalCreate, protocol.OpGoalTransition, protocol.OpPlanDisrupt,
+			protocol.OpPlanAccept, protocol.OpCheckpointSave, protocol.OpArtifactSave,
+			protocol.OpMemorySave, protocol.OpMemoryForget, protocol.OpPriorityReject,
 		},
 	})
 }
@@ -359,6 +359,34 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, bkp)
 }
 
+func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
+	var bkp store.ManagedBackup
+	if err := decodeBoundedJSON(r.Body, 4*1024*1024, "managed backup payload exceeds 4 MiB limit", "invalid managed backup envelope", &bkp); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	rcpt, err := s.store.VerifyManagedBackupPreview(bkp, time.Now().UTC())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rcpt)
+}
+
+func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
+	var bkp store.ManagedBackup
+	if err := decodeBoundedJSON(r.Body, 4*1024*1024, "managed backup payload exceeds 4 MiB limit", "invalid managed backup envelope", &bkp); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	rcpt, err := s.store.RestoreManagedBackup(bkp, time.Now().UTC())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rcpt)
+}
+
 func (s *Server) handleBundleIssue(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DeviceID     string `json:"device_id"`
@@ -375,7 +403,11 @@ func (s *Server) handleBundleIssue(w http.ResponseWriter, r *http.Request) {
 	if req.CoverageDays == 0 {
 		req.CoverageDays = 7
 	}
-	rev := s.bundleRev.Add(1)
+	rev, rErr := s.store.NextBundleRevision()
+	if rErr != nil {
+		writeDomainError(w, rErr)
+		return
+	}
 	bundle, bErr := s.store.Notify().IssueScheduleBundle(
 		fmt.Sprintf("bundle-%d", rev),
 		req.DeviceID,

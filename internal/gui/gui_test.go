@@ -70,6 +70,16 @@ func TestGioHeadlessFrameLayoutSearchStartCheckpointResearchWASIAndBoundaries(t 
 		t.Fatalf("expected WASI pacing summary & diagnostics after task revision advance, got %q", ui.wasiSummary)
 	}
 
+	// Zero-reason Attendee RSVP cycling + Watermarked Encrypted Backup verification
+	ui.cycleEventRSVP(ui.snap.Events[0])
+	if ui.snap.Events[0].AttendeeStatus != "tentative" {
+		t.Fatalf("expected event attendee_status=tentative after cycleEventRSVP, got %q", ui.snap.Events[0].AttendeeStatus)
+	}
+	ui.runWatermarkedBackupPreview()
+	if !strings.Contains(ui.backupSummary, "Watermarked Backup") {
+		t.Fatalf("expected Watermarked Backup summary, got %q", ui.backupSummary)
+	}
+
 	ui.runBundleIssuePreview()
 	if !strings.Contains(ui.bundleSummary, "7-Day Android Schedule Bundle") {
 		t.Fatalf("expected 7-day Android bundle summary, got %q", ui.bundleSummary)

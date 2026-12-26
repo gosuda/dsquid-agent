@@ -492,6 +492,7 @@ type MemoryFact struct {
 // RejectedPriority records a user's explicit correction so replanning does not
 // silently reinstate a rejected priority (PROD-017, PROD-A11).
 type RejectedPriority struct {
+	ID     string    `json:"id,omitempty"`
 	Scope  string    `json:"scope"`
 	ItemID string    `json:"item_id"`
 	Reason string    `json:"reason,omitempty"`

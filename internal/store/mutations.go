@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gosuda/dsquid-agent/internal/domain"
+	"github.com/gosuda/dsquid-agent/internal/integrations/googlecalendar"
 	"github.com/gosuda/dsquid-agent/internal/notify"
 	"github.com/gosuda/dsquid-agent/internal/planning"
 	"github.com/gosuda/dsquid-agent/internal/protocol"
@@ -178,6 +179,12 @@ func (s *Store) dispatchDeviceOwnedLocked(
 		committedRev = 1
 	case protocol.OpQuietSet:
 		scopeStr, _ := payloadMap["scope"].(string)
+		scope := notify.QuietScope(scopeStr)
+		switch scope {
+		case notify.QuietNone, notify.QuietFocus, notify.QuietOptional, notify.QuietAll:
+		default:
+			return rejectedReply(env.CommandID, domain.NewFieldError(domain.ErrInvalidInput, "payload.scope", "invalid quiet scope"))
+		}
 		minutes, _ := extractIntField(payloadMap, "duration_minutes", 0)
 		remoteOnline := true
 		if ro, ok := payloadMap["remote_online"].(bool); ok {
@@ -185,19 +192,37 @@ func (s *Store) dispatchDeviceOwnedLocked(
 		}
 		var until *time.Time
 		untilResumed := false
-		if minutes > 0 {
+		if minutes > 0 && scope != notify.QuietNone {
 			u := time.Now().UTC().Add(time.Duration(minutes) * time.Minute)
 			until = &u
-		} else if notify.QuietScope(scopeStr) != notify.QuietNone {
+		} else if scope != notify.QuietNone {
 			untilResumed = true
 		}
-		s.notifyEng.SetQuiet(notify.QuietScope(scopeStr), until, untilResumed, remoteOnline)
+		pol := s.notifyEng.SetQuiet(scope, until, untilResumed, remoteOnline)
+		quietCT, encErr := s.vault.EncryptJSON("quiet_policy:device", pol)
+		if encErr != nil {
+			return rejectedReply(env.CommandID, encErr)
+		}
+		if _, dbErr := s.db.Exec(`
+			INSERT INTO aggregates (kind, id, revision, tombstoned, ciphertext, updated_at)
+			VALUES ('quiet_policy', 'device', 1, 0, ?, ?)
+			ON CONFLICT(kind, id) DO UPDATE SET
+				revision = aggregates.revision + 1,
+				tombstoned = 0,
+				ciphertext = excluded.ciphertext,
+				updated_at = excluded.updated_at
+		`, quietCT, nowStr); dbErr != nil {
+			return rejectedReply(env.CommandID, domain.NewError(domain.ErrStorageUnavailable, dbErr.Error()))
+		}
 		committedRev = 1
 	}
 
 	// Record receipt for idempotency
-	encBody, _ := s.vault.EncryptJSON("receipt:"+receiptID, map[string]any{"op": env.Operation})
-	_, _ = s.db.Exec(`
+	encBody, encErr := s.vault.EncryptJSON("receipt:"+receiptID, map[string]any{"op": env.Operation})
+	if encErr != nil {
+		return rejectedReply(env.CommandID, encErr)
+	}
+	if _, dbErr := s.db.Exec(`
 		INSERT INTO command_receipts (
 			principal_scope, owner_epoch, idempotency_key, receipt_id, original_command_id,
 			keyed_digest, operation, target_kind, target_id, terminal_outcome,
@@ -205,7 +230,9 @@ func (s *Store) dispatchDeviceOwnedLocked(
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?)
 	`, auth.PrincipalScope, auth.OwnerEpoch, env.IdempotencyKey, receiptID, env.CommandID,
 		digest, env.Operation, env.Target.Kind, env.Target.ID, string(protocol.OutcomeCommitted),
-		committedRev, nowStr, encBody)
+		committedRev, nowStr, encBody); dbErr != nil {
+		return rejectedReply(env.CommandID, domain.NewError(domain.ErrStorageUnavailable, dbErr.Error()))
+	}
 
 	targetCopy := env.Target
 	return protocol.CommandReply{
@@ -367,9 +394,17 @@ func (s *Store) applyDomainMutationTx(
 		if src == "" {
 			src = "native"
 		}
+		organizerSelf := true
+		if rawOrg, has := payload["organizer_self"].(bool); has {
+			organizerSelf = rawOrg
+		}
 		srcState := domain.EventNativeConfirmed
 		if src == "google_calendar" {
-			srcState = domain.EventProviderPending
+			if organizerSelf {
+				srcState = domain.EventProviderPending
+			} else {
+				srcState = domain.EventProviderSynced
+			}
 		}
 		allDay, _ := payload["all_day"].(bool)
 		ev := domain.CalendarEvent{
@@ -386,7 +421,8 @@ func (s *Store) applyDomainMutationTx(
 			PrivatePrepNotes: strField(payload, "private_prep_notes"),
 			Availability:     defaultStr(strField(payload, "availability"), "busy"),
 			Visibility:       defaultStr(strField(payload, "visibility"), "default"),
-			OrganizerSelf:    true,
+			OrganizerSelf:    organizerSelf,
+			AttendeeStatus:   strField(payload, "attendee_status"),
 			Source:           src,
 			SourceState:      srcState,
 			UpdatedAt:        now,
@@ -394,7 +430,7 @@ func (s *Store) applyDomainMutationTx(
 		if err := s.putAggregateTx(tx, "event", ev.ID, ev.Revision, false, ev, now); err != nil {
 			return 0, nil, err
 		}
-		if src == "google_calendar" {
+		if src == "google_calendar" && organizerSelf {
 			effID := "eff-" + uuid.NewString()
 			effectIDs = append(effectIDs, effID)
 			if err := s.insertOutboxTx(tx, effID, ev.ID, "google_calendar.create", ev, now); err != nil {
@@ -437,6 +473,43 @@ func (s *Store) applyDomainMutationTx(
 		} else {
 			ev.StartAt = strField(payload, "start_at")
 			ev.EndAt = strField(payload, "end_at")
+		}
+		if err := s.putAggregateTx(tx, "event", ev.ID, ev.Revision, false, ev, now); err != nil {
+			return 0, nil, err
+		}
+		return ev.Revision, effectIDs, nil
+
+	case protocol.OpEventRSVP:
+		expRev, err := expectedRevision(env)
+		if err != nil {
+			return 0, nil, err
+		}
+		var ev domain.CalendarEvent
+		if err := s.loadAggregateAtRevisionTx(tx, "event", env.Target.ID, expRev, &ev); err != nil {
+			return 0, nil, err
+		}
+		rsvp, vErr := googlecalendar.ValidateAttendeeRSVP(strField(payload, "status"), ev.OrganizerSelf, false)
+		if vErr != nil {
+			return 0, nil, vErr
+		}
+		rev, err := domain.NextRevision(ev.Revision)
+		if err != nil {
+			return 0, nil, err
+		}
+		ev.AttendeeStatus = rsvp.Status
+		ev.Revision = rev
+		ev.UpdatedAt = now
+		if ev.Source == "google_calendar" {
+			ev.SourceState = domain.EventProviderPending
+			effID := "eff-" + uuid.NewString()
+			effectIDs = append(effectIDs, effID)
+			if err := s.insertOutboxTx(tx, effID, ev.ID, "google_calendar.rsvp", map[string]string{
+				"event_id": ev.ID,
+				"status":   rsvp.Status,
+				"comment":  rsvp.Comment, // Always empty: zero personal justification disclosed (PRV-006)
+			}, now); err != nil {
+				return 0, nil, err
+			}
 		}
 		if err := s.putAggregateTx(tx, "event", ev.ID, ev.Revision, false, ev, now); err != nil {
 			return 0, nil, err
@@ -723,6 +796,7 @@ func (s *Store) applyDomainMutationTx(
 
 	case protocol.OpPriorityReject:
 		rp := domain.RejectedPriority{
+			ID:     env.Target.ID,
 			Scope:  defaultStr(strField(payload, "scope"), "today"),
 			ItemID: strField(payload, "item_id"),
 			Reason: strField(payload, "reason"),

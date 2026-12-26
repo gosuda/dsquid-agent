@@ -122,7 +122,7 @@ func (m Model) RenderString() string {
 	// 5. Fixed Bottom Dock: Status + Accessible Keyboard Controls
 	statusLine := cardStyle.Render(
 		accentBadge.Render("STATUS · ") + m.statusBanner + "\n" +
-			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [C] Checkpoint  [/] Filter  [m/l/g] Disruptions  [R] G1 Research  [w] WASI  [f/z] Mindful/Ground  [b] Boundaries  [p/e] .ics  [!] Stop  [q] Quit"),
+			mutedStyle.Render("Keys: [1-4/Tab] Surfaces  [c] Capture  [C] Checkpoint  [/] Filter  [y] RSVP  [m/l/g] Disruptions  [R] G1 Research  [w] WASI  [f/z] Mindful/Ground  [b/B/E] Boundaries/Backup/Erase  [p/e] .ics  [!] Stop  [q] Quit"),
 	)
 
 	sections := []string{topRow, metaRow}
@@ -176,7 +176,11 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 
 	var schedLines []string
 	for _, ev := range m.snap.Events {
-		syncBadge := fmt.Sprintf("[%s · %s]", ev.Source, ev.SourceState)
+		rsvpBadge := ""
+		if ev.AttendeeStatus != "" {
+			rsvpBadge = " · RSVP: " + ev.AttendeeStatus
+		}
+		syncBadge := fmt.Sprintf("[%s · %s%s]", ev.Source, ev.SourceState, rsvpBadge)
 		schedLines = append(schedLines, fmt.Sprintf("  ● APPOINTMENT  %s → %s  %s  %s", shortTime(ev.StartAt), shortTime(ev.EndAt), ev.Title, muted.Render(syncBadge)))
 	}
 	for _, blk := range m.snap.Blocks {
@@ -202,7 +206,7 @@ func (m Model) renderToday(card, accent, muted, caution lipgloss.Style) string {
 		"  [m] Make today smaller   [l] I'm running late   [g] Something changed"
 
 	return card.Render(
-		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore  [C] Checkpoint  [/] Filter)") + "\n" +
+		accent.Render("TODAY · ORIENT & CONTINUE") + "  " + muted.Render("([s] Start without timer  [x/Enter] Complete/Restore  [y] RSVP  [C] Checkpoint  [/] Filter)") + "\n" +
 			strings.Join(nextLines, "\n") +
 			cpSection + "\n\n" +
 			accent.Render("GENUINE COMMITMENTS, TRANSITIONS & RECOVERY") + "\n" +
@@ -240,7 +244,7 @@ func (m Model) renderConversations(card, accent, muted lipgloss.Style) string {
 }
 
 func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
-	viewBar := fmt.Sprintf("Schedule View [v]: %s  │  WASI Pacing Heuristic [w]  │  Tasks (%d) · Goals (%d)",
+	viewBar := fmt.Sprintf("Schedule View [v]: %s  │  Attendee RSVP [y]  │  WASI Pacing Heuristic [w]  │  Tasks (%d) · Goals (%d)",
 		plansViewNames[m.plansView], len(m.snap.Tasks), len(m.snap.Goals))
 
 	var propBox string
@@ -276,8 +280,9 @@ func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
 	case PlansViewList:
 		viewBody = append(viewBody, muted.Render("  TYPE         TIME / SCOPE        TITLE & SOURCE AUTHORITY (100% keyboard operable)"))
 		for _, ev := range m.snap.Events {
-			viewBody = append(viewBody, fmt.Sprintf("  Appointment  %s-%s   %s [%s · %s]",
-				shortTime(ev.StartAt), shortTime(ev.EndAt), ev.Title, ev.Source, ev.SourceState))
+			rsvp := defaultRSVPWord(ev.AttendeeStatus)
+			viewBody = append(viewBody, fmt.Sprintf("  Appointment  %s-%s   %s [%s · %s · RSVP: %s]",
+				shortTime(ev.StartAt), shortTime(ev.EndAt), ev.Title, ev.Source, ev.SourceState, rsvp))
 		}
 		for _, b := range m.snap.Blocks {
 			viewBody = append(viewBody, fmt.Sprintf("  Block(%-4s)  %s-%s   %s [rev %d]",
@@ -289,7 +294,8 @@ func (m Model) renderPlans(card, accent, muted, caution lipgloss.Style) string {
 			viewBody = append(viewBody, fmt.Sprintf("    %s │ %-11s │ %s", shortTime(b.StartAt), b.Role, b.Title))
 		}
 		for _, ev := range m.snap.Events {
-			viewBody = append(viewBody, fmt.Sprintf("    %s │ appointment │ %s (%s)", shortTime(ev.StartAt), ev.Title, ev.SourceState))
+			viewBody = append(viewBody, fmt.Sprintf("    %s │ appointment │ %s (%s · RSVP: %s)",
+				shortTime(ev.StartAt), ev.Title, ev.SourceState, defaultRSVPWord(ev.AttendeeStatus)))
 		}
 	case PlansViewWeek:
 		viewBody = append(viewBody, "  Week 52 (Dec 21 – Dec 27, 2026) · Asia/Seoul · Unallocated slots remain calm empty ground:")
@@ -329,7 +335,7 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 		memLines = append(memLines, muted.Render("  No remembered facts stored."))
 	}
 
-	migrationHint := "  Press [p] to run side-effect-free .ics import rehearsal (VALARM/ATTENDEE/ATTACH suppressed), [e] for Busy .ics & archive, or [b] for Compatibility & Erasure Inspector."
+	migrationHint := "  Press [p] for side-effect-free .ics import rehearsal, [e] for Busy .ics & archive, [B] for watermarked encrypted backup restore, or [b] for Compatibility & Erasure Inspector."
 	if m.lastImportBatchID != "" {
 		migrationHint = "  Active local import batch ready (0 invitations sent) — press [p] to undo batch before external publication."
 	}
@@ -348,12 +354,16 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 		if m.bundleSummary != "" {
 			bundleLine = "  • " + m.bundleSummary
 		}
+		backupLine := "  • Watermarked Encrypted Backup [B]: ready to export 14-day backup & verify quarantined restore (PRV-017)"
+		if m.backupSummary != "" {
+			backupLine = "  • " + m.backupSummary
+		}
 		eraseLine := "  • Multi-Phase Scoped Erasure [E]: ready to purge conversation scope while preserving independent Library briefs"
 		if m.erasureSummary != "" {
 			eraseLine = "  • " + m.erasureSummary
 		}
-		boundaryBox = "\n\n" + accent.Render("DECLARED COMPATIBILITY, PAIRED BUNDLE & SCOPED ERASURE INSPECTOR (CAL-001, NOT-011, PRV-014)") + "\n" +
-			strings.Join(matLines, "\n") + "\n" + bundleLine + "\n" + eraseLine
+		boundaryBox = "\n\n" + accent.Render("DECLARED COMPATIBILITY, PAIRED BUNDLE, BACKUP & SCOPED ERASURE INSPECTOR (CAL-001, NOT-011, PRV-014, PRV-017)") + "\n" +
+			strings.Join(matLines, "\n") + "\n" + bundleLine + "\n" + backupLine + "\n" + eraseLine
 	}
 
 	return card.Render(
@@ -366,6 +376,13 @@ func (m Model) renderLibrary(card, accent, muted lipgloss.Style) string {
 			strings.Join(memLines, "\n") +
 			boundaryBox,
 	)
+}
+
+func defaultRSVPWord(s string) string {
+	if s == "" {
+		return "organizer"
+	}
+	return s
 }
 
 func truncateStr(s string, n int) string {

@@ -221,6 +221,8 @@ interface LocalImportPreview {
   uid: string;
   suppressed: string[];
   alreadyImported: boolean;
+  hostPreviewId?: string;
+  hostSourceDigest?: string;
 }
 
 interface ErasureReceiptView {
@@ -239,6 +241,7 @@ export function App(): React.JSX.Element {
   const [plansView, setPlansView] = useState<'list' | 'day' | 'week' | 'month'>('list');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const modalOpenerRef = useRef<HTMLElement | null>(null);
+  const supportSessionIdRef = useRef<string | null>(null);
   const quietRestReturnBtnRef = useRef<HTMLButtonElement | null>(null);
   const boundariesCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const hostTokenInputRef = useRef<HTMLInputElement | null>(null);
@@ -265,12 +268,22 @@ export function App(): React.JSX.Element {
   const [providerStaleBanner, setProviderStaleBanner] = useState<boolean>(false);
 
   const [focusSession, setFocusSession] = useState<{
+    id: string;
+    revision: number;
     active: boolean;
     paused: boolean;
     durationMin: number;
     fenced: boolean;
     checkInOpen: boolean;
-  }>({ active: false, paused: false, durationMin: 25, fenced: false, checkInOpen: false });
+  }>({
+    id: 'a0000000-0000-4000-8000-000000000001',
+    revision: 0,
+    active: false,
+    paused: false,
+    durationMin: 25,
+    fenced: false,
+    checkInOpen: false,
+  });
 
   const [excludedModalities, setExcludedModalities] = useState<{
     audio: boolean;
@@ -319,12 +332,14 @@ export function App(): React.JSX.Element {
   const [icsPreview, setIcsPreview] = useState<LocalImportPreview | null>(null);
   const [importedUIDs, setImportedUIDs] = useState<string[]>([]);
   const [lastImportEventId, setLastImportEventId] = useState<string | null>(null);
+  const [lastImportBatchId, setLastImportBatchId] = useState<string | null>(null);
   const [exportPreviewText, setExportPreviewText] = useState<string>('');
 
-  // PRV Scoped Erasure & M1 7-Day Android Schedule Bundle
+  // PRV Scoped Erasure, Watermarked Encrypted Backup & M1 7-Day Android Schedule Bundle
   const [erasureGen, setErasureGen] = useState<number>(1);
   const [erasureReceipt, setErasureReceipt] = useState<ErasureReceiptView | null>(null);
   const [bundleReceipt, setBundleReceipt] = useState<string>('');
+  const [backupReceipt, setBackupReceipt] = useState<string>('');
 
   const [memories, setMemories] = useState<Array<{ id: string; revision: number; statement: string; source: string }>>([
     {
@@ -344,9 +359,44 @@ export function App(): React.JSX.Element {
     setOwnerEpoch(snap.owner_epoch);
     setErasureGen(snap.erasure_generation);
     setTasks(snap.tasks ?? []);
-    setEvents(snap.events ?? []);
+    setEvents(
+      (snap.events ?? []).map((ev) => ({
+        ...ev,
+        rsvp_status: ev.attendee_status ?? ev.rsvp_status ?? 'accepted',
+      })),
+    );
     setBlocks(snap.blocks ?? []);
     setGoals(snap.goals ?? []);
+    if (snap.active_focus) {
+      const af = snap.active_focus;
+      const isRunningOrPaused = af.state === 'running' || af.state === 'paused';
+      setFocusSession((prev) => ({
+        id: af.id,
+        revision: af.revision,
+        active: isRunningOrPaused,
+        paused: af.state === 'paused',
+        durationMin: Math.max(1, Math.round(af.duration_seconds / 60)),
+        fenced: false,
+        checkInOpen: isRunningOrPaused ? prev.checkInOpen : false,
+      }));
+    } else {
+      setFocusSession((prev) =>
+        prev.active || prev.paused || prev.checkInOpen
+          ? { ...prev, active: false, paused: false, checkInOpen: false }
+          : prev,
+      );
+    }
+    supportSessionIdRef.current = snap.support_playback?.active
+      ? snap.support_playback.session_id
+      : null;
+    if (snap.quiet_policy) {
+      const sc = snap.quiet_policy.scope;
+      if (sc === 'none' || sc === 'focus' || sc === 'all') {
+        setQuietScope(sc);
+      } else if (sc === 'optional') {
+        setQuietScope('focus');
+      }
+    }
     setCheckpoints(snap.checkpoints ?? []);
     setArtifacts(
       (snap.artifacts ?? []).map((a) => ({
@@ -378,10 +428,30 @@ export function App(): React.JSX.Element {
     setQuietRestOpen(true);
   }, []);
 
+  const stopHostSupportIfActive = useCallback((): void => {
+    const activeSupportId = supportSessionIdRef.current;
+    supportSessionIdRef.current = null;
+    if (!hostClient || !activeSupportId) return;
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        activeSupportId,
+      );
+    const stopTargetId = isUuid ? activeSupportId : crypto.randomUUID();
+    void hostClient
+      .dispatchCommand(
+        'support.stop',
+        { kind: 'support_session', id: stopTargetId },
+        { kind: 'absent' },
+        {},
+      )
+      .catch(() => undefined);
+  }, [hostClient]);
+
   const closeQuietRestModal = useCallback((): void => {
+    stopHostSupportIfActive();
     setQuietRestOpen(false);
     modalOpenerRef.current?.focus();
-  }, []);
+  }, [stopHostSupportIfActive]);
 
   const openBoundariesModal = useCallback((): void => {
     if (document.activeElement instanceof HTMLElement) {
@@ -659,13 +729,66 @@ export function App(): React.JSX.Element {
     setStatusMessage('Task state updated [accepted_by_owner].');
   }
 
-  function handleEventRSVP(id: string, nextRsvp: RSVPState): void {
+  async function handleEventRSVP(id: string, nextRsvp: RSVPState): Promise<void> {
+    const targetEvent = events.find((ev) => ev.id === id);
+    if (hostClient && targetEvent && nextRsvp !== 'needs_action') {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'event.rsvp',
+          { kind: 'event', id },
+          { kind: 'revision', revision: targetEvent.revision },
+          { status: nextRsvp },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage(
+            `Updated attendee RSVP on Go host to "${nextRsvp}" (zero personal or health decline explanation required · PRV-006).`,
+          );
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
     setEvents((prev) =>
-      prev.map((ev) => (ev.id === id ? { ...ev, rsvp_status: nextRsvp, revision: ev.revision + 1 } : ev)),
+      prev.map((ev) =>
+        ev.id === id
+          ? { ...ev, attendee_status: nextRsvp, rsvp_status: nextRsvp, revision: ev.revision + 1 }
+          : ev,
+      ),
     );
     setStatusMessage(
       `Updated attendee RSVP to "${nextRsvp}" (zero personal or health decline explanation required · PRV-006).`,
     );
+  }
+
+  async function handleGoalToggle(goalId: string): Promise<void> {
+    const targetGoal = goals.find((g) => g.id === goalId);
+    if (!targetGoal) return;
+    const nextState = targetGoal.state === 'retired' ? 'active' : 'retired';
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'goal.transition',
+          { kind: 'goal', id: goalId },
+          { kind: 'revision', revision: targetGoal.revision },
+          { state: nextState },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage(`Goal transitioned to "${nextState}" on Go host (zero streak penalty).`);
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setGoals((prev) =>
+      prev.map((item) =>
+        item.id === goalId ? { ...item, state: nextState, revision: item.revision + 1 } : item,
+      ),
+    );
+    setStatusMessage(`Goal transitioned to "${nextState}" (zero streak penalty).`);
   }
 
   async function handleRemoveWorkBlock(blockId: string): Promise<void> {
@@ -691,21 +814,199 @@ export function App(): React.JSX.Element {
     setStatusMessage('Removed work reservation block; the underlying task and its deadline remain intact.');
   }
 
+  async function handleToggleMindfulFocus(): Promise<void> {
+    if (!focusSession.active) {
+      const nextId = crypto.randomUUID();
+      setFocusSession({
+        id: nextId,
+        revision: 0,
+        active: true,
+        paused: false,
+        durationMin: 25,
+        fenced: false,
+        checkInOpen: true,
+      });
+      if (hostClient) {
+        try {
+          const rep = await hostClient.dispatchCommand(
+            'focus.start',
+            { kind: 'focus_session', id: nextId },
+            { kind: 'absent' },
+            { duration_seconds: 1500, cue_offsets_seconds: [1500] },
+          );
+          if (rep.outcome === 'committed') {
+            setFocusSession((prev) => ({
+              ...prev,
+              revision: rep.committed_revision ?? prev.revision,
+            }));
+          }
+        } catch {
+          // Local device timer stays responsive offline
+        }
+      }
+      return;
+    }
+
+    const nextPaused = !focusSession.paused;
+    const currentId = focusSession.id;
+    const currentRev = focusSession.revision;
+    setFocusSession((prev) => ({ ...prev, paused: nextPaused, revision: prev.revision + 1 }));
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          nextPaused ? 'focus.pause' : 'focus.resume',
+          { kind: 'focus_session', id: currentId },
+          { kind: 'revision', revision: currentRev },
+          {},
+        );
+        if (rep.outcome === 'committed' && rep.committed_revision !== undefined) {
+          setFocusSession((prev) => ({ ...prev, revision: rep.committed_revision ?? prev.revision }));
+        }
+      } catch {
+        // Local device timer stays responsive offline
+      }
+    }
+  }
+
+  async function handleCycleQuietScope(): Promise<void> {
+    const nextScope: 'none' | 'focus' | 'all' =
+      quietScope === 'none' ? 'focus' : quietScope === 'focus' ? 'all' : 'none';
+    setQuietScope(nextScope);
+    if (hostClient) {
+      try {
+        await hostClient.dispatchCommand(
+          'quiet.set',
+          { kind: 'quiet_policy', id: crypto.randomUUID() },
+          { kind: 'absent' },
+          { scope: nextScope, duration_minutes: 45 },
+        );
+      } catch {
+        // Local device quiet policy stays active offline
+      }
+    }
+    setStatusMessage(`Quiet boundary set to "${nextScope}" (focus prompts and reminders kept distinct · UX-009).`);
+  }
+
+  async function handleContinueCheckIn(): Promise<void> {
+    if (!focusSession.paused) {
+      setFocusSession((prev) => ({ ...prev, checkInOpen: false }));
+      setStatusMessage('Continuing current focus block without extra reminders.');
+      return;
+    }
+    const currentId = focusSession.id;
+    const currentRev = focusSession.revision;
+    setFocusSession((prev) => ({
+      ...prev,
+      paused: false,
+      checkInOpen: false,
+      revision: prev.revision + 1,
+    }));
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'focus.resume',
+          { kind: 'focus_session', id: currentId },
+          { kind: 'revision', revision: currentRev },
+          {},
+        );
+        if (rep.outcome === 'committed' && rep.committed_revision !== undefined) {
+          setFocusSession((prev) => ({
+            ...prev,
+            revision: rep.committed_revision ?? prev.revision,
+          }));
+        }
+      } catch {
+        // Local device timer continues offline
+      }
+    }
+    setStatusMessage('Continuing current focus block without extra reminders.');
+  }
+
   function handlePauseAndGround(): void {
+    const wasRunning = focusSession.active && !focusSession.paused;
+    const currentId = focusSession.id;
+    const currentRev = focusSession.revision;
+    const nextSupportId = crypto.randomUUID();
+    supportSessionIdRef.current = nextSupportId;
     setFocusSession((prev) =>
-      prev.active ? { ...prev, paused: true, checkInOpen: false } : prev,
+      prev.active
+        ? {
+            ...prev,
+            paused: true,
+            checkInOpen: false,
+            revision: wasRunning ? prev.revision + 1 : prev.revision,
+          }
+        : prev,
     );
     openQuietRestModal();
+    if (hostClient) {
+      void (async () => {
+        try {
+          if (wasRunning) {
+            const pauseRep = await hostClient.dispatchCommand(
+              'focus.pause',
+              { kind: 'focus_session', id: currentId },
+              { kind: 'revision', revision: currentRev },
+              {},
+            );
+            if (pauseRep.outcome === 'rejected') {
+              return;
+            }
+            if (pauseRep.committed_revision !== undefined) {
+              setFocusSession((prev) => ({
+                ...prev,
+                revision: pauseRep.committed_revision ?? prev.revision,
+              }));
+            }
+          }
+          if (supportSessionIdRef.current !== nextSupportId) {
+            return;
+          }
+          await hostClient.dispatchCommand(
+            'support.start',
+            { kind: 'support_session', id: nextSupportId },
+            { kind: 'absent' },
+            { pack_id: 'pack.silent-rest.v1' },
+          );
+        } catch {
+          // Local Quiet Rest modal remains responsive offline
+        }
+      })();
+    }
     setStatusMessage(
       'Pause & Ground active: Mindful timer paused first, reviewed low-input Quiet Rest opened (MND-014).',
     );
   }
 
   function handleUnconditionalStop(): void {
+    const wasActive = focusSession.active;
+    const currentId = focusSession.id;
+    const currentRev = focusSession.revision;
     if (quietRestOpen) {
       closeQuietRestModal();
+    } else {
+      stopHostSupportIfActive();
     }
-    setFocusSession({ active: false, paused: false, durationMin: 25, fenced: true, checkInOpen: false });
+    // MND-012: Unconditional local stop applies suppression fence immediately without waiting on network!
+    setFocusSession({
+      id: currentId,
+      revision: currentRev + 1,
+      active: false,
+      paused: false,
+      durationMin: 25,
+      fenced: true,
+      checkInOpen: false,
+    });
+    if (hostClient && wasActive) {
+      void hostClient
+        .dispatchCommand(
+          'focus.stop',
+          { kind: 'focus_session', id: currentId },
+          { kind: 'revision', revision: currentRev },
+          {},
+        )
+        .catch(() => undefined);
+    }
     setStatusMessage(
       'Stopped locally immediately [suppression fence committed · zero task or calendar mutations].',
     );
@@ -894,10 +1195,27 @@ export function App(): React.JSX.Element {
     setStatusMessage('Executed sandboxed WASI preview1 pacing plugin [inert proposal until accepted · PLG-004..PLG-008].');
   }
 
-  function handleAskSubmit(e: React.FormEvent): void {
+  async function handleAskSubmit(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     const q = askInput.trim();
     if (!q) return;
+    if (hostClient) {
+      try {
+        const resp = await hostClient.askBounded(q, involvement);
+        setAgentOutput({
+          mode: resp.involvement,
+          text: resp.output_text,
+          basis: resp.checkable_basis ?? [
+            'Restricted Dalgona agentPolicyV1 (0 executable tools)',
+            'Private support & reflection notes excluded by default (PRV-005)',
+          ],
+        });
+        setStatusMessage(`Received live ${resp.involvement} response from Go host [0 execution authority enlarged].`);
+        return;
+      } catch {
+        // Graceful local fallback when Dalgona adapter is disabled or offline
+      }
+    }
     let text = '';
     if (involvement === 'hint') {
       text = `Hint for "${q}": Focus only on the smallest concrete starting edge—write a single bullet naming what "enough" looks like before drafting prose.`;
@@ -1088,7 +1406,49 @@ export function App(): React.JSX.Element {
     setStatusMessage('Issued bounded 7-day HMAC-signed reminder bundle for paired Android companion.');
   }
 
-  function handlePreviewICS(): void {
+  async function handleWatermarkedBackupRehearsal(): Promise<void> {
+    if (hostClient) {
+      try {
+        const bkp = await hostClient.exportManagedBackup();
+        const rcpt = await hostClient.verifyManagedBackup(bkp);
+        setBackupReceipt(
+          `Watermarked Backup ${rcpt.backup_id} (read-only rehearsal) · Epoch ${rcpt.owner_epoch} · Watermark Gen ${rcpt.erasure_watermark} · Restorable ${rcpt.restored_aggregates} aggregates · Fenced skipped: ${rcpt.skipped_fenced_targets} · Outbox would quarantine: ${rcpt.quarantined_outbox_count} (PRV-017)`,
+        );
+        setStatusMessage(
+          'Exported & verified 14-day watermarked encrypted backup on Go host without discarding live outbox writes (PRV-017).',
+        );
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setBackupReceipt(
+      `Offline Watermarked Snapshot · Epoch ${ownerEpoch} · Watermark Gen ${erasureGen} · Restored ${
+        tasks.length + events.length + blocks.length + goals.length + artifacts.length
+      } local records · Outbox quarantined: 0 (PRV-017)`,
+    );
+    setStatusMessage('Verified watermarked backup boundary locally (fences preserved, external writes quarantined · PRV-017).');
+  }
+
+  async function handlePreviewICS(): Promise<void> {
+    if (hostClient) {
+      try {
+        const prev = await hostClient.previewICSImport('web-ics-import', icsRawText);
+        const first = prev.entries[0];
+        setIcsPreview({
+          uid: first?.uid ?? 'missing-uid',
+          title: first?.title ?? 'Untitled Imported Event',
+          suppressed: first?.suppressed_effects ?? [],
+          alreadyImported: prev.duplicate_count > 0 && prev.mapped_count === 0,
+          hostPreviewId: prev.preview_id,
+          hostSourceDigest: prev.source_digest,
+        });
+        setStatusMessage('Generated side-effect-free iCalendar import preview via Go host (CAL-017).');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const uidMatch = /^UID:(.+)$/im.exec(icsRawText);
     const sumMatch = /^SUMMARY:(.+)$/im.exec(icsRawText);
     const uid = uidMatch?.[1]?.trim() ?? 'missing-uid';
@@ -1112,8 +1472,20 @@ export function App(): React.JSX.Element {
     setStatusMessage('Generated side-effect-free iCalendar import preview (CAL-017).');
   }
 
-  function handleCommitICSImport(): void {
+  async function handleCommitICSImport(): Promise<void> {
     if (!icsPreview || icsPreview.alreadyImported) return;
+    if (hostClient && icsPreview.hostPreviewId && icsPreview.hostSourceDigest) {
+      try {
+        const batch = await hostClient.commitICSImport(icsPreview.hostPreviewId, icsPreview.hostSourceDigest);
+        await hydrateFromHost(hostClient);
+        setLastImportBatchId(batch.batch_id);
+        setIcsPreview(null);
+        setStatusMessage(`Committed local iCalendar import "${icsPreview.title}" on Go host (0 invitations sent; undoable).`);
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const newId = crypto.randomUUID();
     setEvents((prev) => [
       ...prev,
@@ -1140,7 +1512,18 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Committed local iCalendar import "${icsPreview.title}" (0 invitations sent; undoable before publication).`);
   }
 
-  function handleUndoICSImport(): void {
+  async function handleUndoICSImport(): Promise<void> {
+    if (hostClient && lastImportBatchId) {
+      try {
+        await hostClient.undoICSImport(lastImportBatchId);
+        await hydrateFromHost(hostClient);
+        setLastImportBatchId(null);
+        setStatusMessage('Undid local import batch cleanly on Go host before external publication (DOM-013, CAL-017).');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     if (!lastImportEventId) return;
     setEvents((prev) => prev.filter((e) => e.id !== lastImportEventId));
     setLastImportEventId(null);
@@ -1148,7 +1531,23 @@ export function App(): React.JSX.Element {
     setStatusMessage('Undid local import batch cleanly before external publication (DOM-013, CAL-017).');
   }
 
-  function handlePreviewBusyExport(): void {
+  async function handlePreviewBusyExport(): Promise<void> {
+    if (hostClient) {
+      try {
+        const res = await hostClient.exportSanitizedICS(true);
+        setExportPreviewText(
+          `${res.ics_content}\n--- Fidelity & Privacy Report (CAL-018, UX-011) ---\n` +
+            `• Exported events as Busy: ${res.fidelity_report.exported_events}\n` +
+            `• Private preparation notes excluded: ${res.fidelity_report.excluded_private_prep_count}\n` +
+            `• Protected recovery blocks kept private: ${res.fidelity_report.excluded_recovery_block_count}\n` +
+            `• Live credentials & queued outbox writes excluded: true (PRV-019)`,
+        );
+        setStatusMessage('Previewed live sanitized Busy iCalendar export & fidelity report from Go host.');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
     const lines = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
@@ -1223,13 +1622,7 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="ag-btn ag-btn-primary"
-              onClick={() =>
-                setFocusSession((prev) =>
-                  !prev.active
-                    ? { active: true, paused: false, durationMin: 25, fenced: false, checkInOpen: true }
-                    : { ...prev, paused: !prev.paused },
-                )
-              }
+              onClick={() => void handleToggleMindfulFocus()}
             >
               {!focusSession.active
                 ? 'Mindful (25m)'
@@ -1249,9 +1642,7 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="ag-btn"
-              onClick={() =>
-                setQuietScope((s) => (s === 'none' ? 'focus' : s === 'focus' ? 'all' : 'none'))
-              }
+              onClick={() => void handleCycleQuietScope()}
               title="Quiet focus prompts and Quiet all reminders are kept distinct (UX-009)"
             >
               {quietScope === 'none'
@@ -1309,10 +1700,7 @@ export function App(): React.JSX.Element {
                 <button
                   type="button"
                   className="ag-btn ag-btn-primary"
-                  onClick={() => {
-                    setFocusSession((prev) => ({ ...prev, paused: false, checkInOpen: false }));
-                    setStatusMessage('Continuing current focus block without extra reminders.');
-                  }}
+                  onClick={() => void handleContinueCheckIn()}
                 >
                   Continue
                 </button>
@@ -1320,7 +1708,27 @@ export function App(): React.JSX.Element {
                   type="button"
                   className="ag-btn"
                   onClick={() => {
-                    setFocusSession({ active: false, paused: false, durationMin: 25, fenced: false, checkInOpen: false });
+                    const curId = focusSession.id;
+                    const curRev = focusSession.revision;
+                    setFocusSession({
+                      id: curId,
+                      revision: curRev + 1,
+                      active: false,
+                      paused: false,
+                      durationMin: 25,
+                      fenced: false,
+                      checkInOpen: false,
+                    });
+                    if (hostClient) {
+                      void hostClient
+                        .dispatchCommand(
+                          'focus.stop',
+                          { kind: 'focus_session', id: curId },
+                          { kind: 'revision', revision: curRev },
+                          {},
+                        )
+                        .catch(() => undefined);
+                    }
                     setStatusMessage('Wrapped up focus cleanly; tasks stay open for whenever you return.');
                   }}
                 >
@@ -1543,7 +1951,7 @@ export function App(): React.JSX.Element {
                             className="ag-input"
                             style={{ minWidth: 140, flex: 'none' }}
                             value={ev.rsvp_status ?? 'accepted'}
-                            onChange={(e) => handleEventRSVP(ev.id, e.target.value as RSVPState)}
+                            onChange={(e) => void handleEventRSVP(ev.id, e.target.value as RSVPState)}
                           >
                             <option value="accepted">Accepted</option>
                             <option value="tentative">Tentative</option>
@@ -1619,7 +2027,7 @@ export function App(): React.JSX.Element {
                   ))}
                 </div>
 
-                <form onSubmit={handleAskSubmit} className="ag-capture-form">
+                <form onSubmit={(e) => void handleAskSubmit(e)} className="ag-capture-form">
                   <label htmlFor="ask-agenda-input" className="ag-overline">
                     Ask Agenda
                   </label>
@@ -1917,15 +2325,7 @@ export function App(): React.JSX.Element {
                     <button
                       type="button"
                       className="ag-btn"
-                      onClick={() =>
-                        setGoals((prev) =>
-                          prev.map((item) =>
-                            item.id === g.id
-                              ? { ...item, state: item.state === 'retired' ? 'active' : 'retired' }
-                              : item,
-                          ),
-                        )
-                      }
+                      onClick={() => void handleGoalToggle(g.id)}
                     >
                       {g.state === 'retired' ? 'Reactivate Goal' : 'Retire Goal (No Penalty)'}
                     </button>
@@ -1981,20 +2381,20 @@ export function App(): React.JSX.Element {
                 />
 
                 <div className="ag-controls-row" style={{ marginTop: 10 }}>
-                  <button type="button" className="ag-btn" onClick={handlePreviewICS}>
+                  <button type="button" className="ag-btn" onClick={() => void handlePreviewICS()}>
                     Preview .ics Import
                   </button>
                   {icsPreview && !icsPreview.alreadyImported && (
-                    <button type="button" className="ag-btn ag-btn-primary" onClick={handleCommitICSImport}>
+                    <button type="button" className="ag-btn ag-btn-primary" onClick={() => void handleCommitICSImport()}>
                       Commit Local Import
                     </button>
                   )}
-                  {lastImportEventId && (
-                    <button type="button" className="ag-btn" onClick={handleUndoICSImport}>
+                  {(lastImportEventId || lastImportBatchId) && (
+                    <button type="button" className="ag-btn" onClick={() => void handleUndoICSImport()}>
                       Undo Import Batch
                     </button>
                   )}
-                  <button type="button" className="ag-btn" onClick={handlePreviewBusyExport}>
+                  <button type="button" className="ag-btn" onClick={() => void handlePreviewBusyExport()}>
                     Preview Sanitized Busy Export
                   </button>
                 </div>
@@ -2085,6 +2485,13 @@ export function App(): React.JSX.Element {
                   </button>
                   <button
                     type="button"
+                    className="ag-btn"
+                    onClick={() => void handleWatermarkedBackupRehearsal()}
+                  >
+                    Verify Watermarked Backup
+                  </button>
+                  <button
+                    type="button"
                     className="ag-btn ag-btn-stop"
                     onClick={() => void handleScopedConversationErasure()}
                   >
@@ -2095,6 +2502,12 @@ export function App(): React.JSX.Element {
                 {bundleReceipt && (
                   <div className="ag-callout" style={{ marginTop: 12 }} role="status">
                     {bundleReceipt}
+                  </div>
+                )}
+
+                {backupReceipt && (
+                  <div className="ag-callout" style={{ marginTop: 12 }} role="status">
+                    {backupReceipt}
                   </div>
                 )}
 

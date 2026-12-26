@@ -152,3 +152,75 @@ func TestAPIAuthenticationEnvelopeCapRemotePendingQ1WASIPluginAndErasureRoutes(t
 		t.Fatalf("expected 200 scoped erasure receipt with pending_device_ack, got %d: %s", recEr.Code, recEr.Body.String())
 	}
 }
+
+func TestAPIRSVPBackupRestoreAndMonotonicBundles(t *testing.T) {
+	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	st.SeedSyntheticDemo()
+
+	srv := NewServer(st, nil, "test-owner-secret", "")
+	h := srv.Handler()
+
+	// Capabilities must advertise event.rsvp
+	reqCap := httptest.NewRequest("GET", "/api/v1/capabilities", nil)
+	recCap := httptest.NewRecorder()
+	h.ServeHTTP(recCap, reqCap)
+	if recCap.Code != http.StatusOK || !strings.Contains(recCap.Body.String(), `"event.rsvp"`) {
+		t.Fatalf("expected event.rsvp in capabilities, got %d: %s", recCap.Code, recCap.Body.String())
+	}
+
+	// Zero-reason attendee RSVP on seeded foreign-organized event
+	rsvpBody := `{"schema_version":"1","command_id":"11111111-1111-4111-8111-111111111111","idempotency_key":"22222222-2222-4222-8222-222222222222","operation":"event.rsvp","target":{"kind":"event","id":"40000000-0000-4000-8000-000000000001"},"precondition":{"kind":"revision","revision":0},"payload":{"status":"tentative"}}`
+	reqRSVP := httptest.NewRequest("POST", "/api/v1/commands", strings.NewReader(rsvpBody))
+	reqRSVP.Header.Set("Authorization", "Bearer test-owner-secret")
+	recRSVP := httptest.NewRecorder()
+	h.ServeHTTP(recRSVP, reqRSVP)
+	if recRSVP.Code != http.StatusOK || !strings.Contains(recRSVP.Body.String(), `"committed"`) {
+		t.Fatalf("expected 200 committed on event.rsvp, got %d: %s", recRSVP.Code, recRSVP.Body.String())
+	}
+
+	// Export managed backup -> restore managed backup -> quarantine queued outbox effect
+	reqExp := httptest.NewRequest("POST", "/api/v1/backups/export", nil)
+	reqExp.Header.Set("Authorization", "Bearer test-owner-secret")
+	recExp := httptest.NewRecorder()
+	h.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusOK {
+		t.Fatalf("expected 200 backup export, got %d: %s", recExp.Code, recExp.Body.String())
+	}
+	backupJSON := recExp.Body.String()
+
+	// Non-destructive backup verification (/api/v1/backups/verify) must NOT cancel queued RSVP outbox write
+	reqVer := httptest.NewRequest("POST", "/api/v1/backups/verify", strings.NewReader(backupJSON))
+	reqVer.Header.Set("Authorization", "Bearer test-owner-secret")
+	recVer := httptest.NewRecorder()
+	h.ServeHTTP(recVer, reqVer)
+	if recVer.Code != http.StatusOK || !strings.Contains(recVer.Body.String(), `"rehearsal_only":true`) || !strings.Contains(recVer.Body.String(), `"quarantined_outbox_count":1`) {
+		t.Fatalf("expected 200 read-only backup verify reporting 1 active outbox effect, got %d: %s", recVer.Code, recVer.Body.String())
+	}
+	snapMid, sErr := st.Snapshot()
+	if sErr != nil || len(snapMid.Outbox) == 0 || snapMid.Outbox[0].State != "queued" {
+		t.Fatalf("expected queued RSVP outbox effect preserved after /api/v1/backups/verify, got %+v err=%v", snapMid.Outbox, sErr)
+	}
+
+	reqRes := httptest.NewRequest("POST", "/api/v1/backups/restore", strings.NewReader(backupJSON))
+	reqRes.Header.Set("Authorization", "Bearer test-owner-secret")
+	recRes := httptest.NewRecorder()
+	h.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), `"quarantined_outbox_count":1`) {
+		t.Fatalf("expected 200 backup restore quarantining 1 queued RSVP outbox effect, got %d: %s", recRes.Code, recRes.Body.String())
+	}
+
+	// Monotonic bundle issuance
+	for _, wantID := range []string{`"bundle_id":"bundle-1"`, `"bundle_id":"bundle-2"`} {
+		reqB := httptest.NewRequest("POST", "/api/v1/bundles/issue", strings.NewReader(`{"device_id":"pixel-9","coverage_days":7}`))
+		reqB.Header.Set("Authorization", "Bearer test-owner-secret")
+		recB := httptest.NewRecorder()
+		h.ServeHTTP(recB, reqB)
+		if recB.Code != http.StatusOK || !strings.Contains(recB.Body.String(), wantID) {
+			t.Fatalf("expected %s, got %d: %s", wantID, recB.Code, recB.Body.String())
+		}
+	}
+}
