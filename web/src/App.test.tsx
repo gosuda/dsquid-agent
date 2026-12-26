@@ -49,7 +49,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Mindful (25m)' }));
     expect(screen.getByText(/Why now:/i)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: /Pause & Ground/i })[0]!);
-    expect(screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
+    expect(screen.getRole ? screen.getByRole('dialog', { name: /Quiet Rest/i }) : screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
     expect(screen.getByText(/Mindful: Paused/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Return to Workspace/i }));
 
@@ -473,6 +473,22 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
         );
       }
 
+      if (parsed.pathname === '/api/v1/backups/verify') {
+        return new Response(
+          JSON.stringify({
+            backup_id: 'bkp-live-1',
+            owner_epoch: 1,
+            erasure_watermark: 1,
+            restored_aggregates: 4,
+            skipped_fenced_targets: 0,
+            quarantined_outbox_count: 1,
+            restored_at: '2026-12-26T00:01:00Z',
+            rehearsal_only: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
       if (parsed.pathname === '/api/v1/backups/restore') {
         return new Response(
           JSON.stringify({
@@ -513,8 +529,30 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
       expect(screen.getByText(/RSVP: declined/i)).toBeInTheDocument();
     });
 
-    // 2. Live Mindful focus.start + unconditional Stop (focus.stop) + Quiet boundary (quiet.set)
+    // 2. Live Mindful focus.start -> toolbar Pause (focus.pause) -> check-in Continue (focus.resume)
+    //    -> ordered Pause & Ground (focus.pause BEFORE support.start) -> Return to Workspace (support.stop)
+    //    -> Quiet boundary (quiet.set) -> unconditional Stop (focus.stop)
     fireEvent.click(screen.getByRole('button', { name: 'Mindful (25m)' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.start');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Pause Mindful' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.pause');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('focus.resume');
+    });
+    const pauseIdxBeforeGround = dispatchedOps.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Pause & Ground' }));
+    await waitFor(() => {
+      expect(dispatchedOps.slice(pauseIdxBeforeGround)).toEqual(['focus.pause', 'support.start']);
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Return to Workspace/i }));
+    await waitFor(() => {
+      expect(dispatchedOps).toContain('support.stop');
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Quiet: Off' }));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
 
@@ -562,6 +600,10 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
 
     expect(dispatchedOps).toContain('event.rsvp');
     expect(dispatchedOps).toContain('focus.start');
+    expect(dispatchedOps).toContain('focus.pause');
+    expect(dispatchedOps).toContain('focus.resume');
+    expect(dispatchedOps).toContain('support.start');
+    expect(dispatchedOps).toContain('support.stop');
     expect(dispatchedOps).toContain('quiet.set');
     expect(dispatchedOps).toContain('focus.stop');
     expect(dispatchedOps).toContain('goal.transition');
@@ -571,6 +613,27 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     expect(hitPaths).toContain('/api/v1/schedule/import-undo');
     expect(hitPaths).toContain('/api/v1/schedule/export.ics?busy_only=1');
     expect(hitPaths).toContain('/api/v1/backups/export');
-    expect(hitPaths).toContain('/api/v1/backups/restore');
+    expect(hitPaths).toContain('/api/v1/backups/verify');
+  });
+
+  it('normalizes middleware HTTP 401/413 command error envelopes in AgendaHostClient.dispatchCommand', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 'authority_denied', message: 'missing or invalid owner bearer token' },
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const { AgendaHostClient } = await import('./lib/client');
+    const client = new AgendaHostClient('http://127.0.0.1:8480', 'stale-token');
+    const rep = await client.dispatchCommand(
+      'quiet.set',
+      { kind: 'quiet_policy', id: '30000000-0000-4000-8000-000000000099' },
+      { kind: 'absent' },
+      { scope: 'focus', duration_minutes: 30 },
+    );
+    expect(rep.outcome).toBe('rejected');
+    expect(rep.error?.code).toBe('authority_denied');
   });
 });

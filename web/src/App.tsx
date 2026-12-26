@@ -241,6 +241,7 @@ export function App(): React.JSX.Element {
   const [plansView, setPlansView] = useState<'list' | 'day' | 'week' | 'month'>('list');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const modalOpenerRef = useRef<HTMLElement | null>(null);
+  const supportSessionIdRef = useRef<string | null>(null);
   const quietRestReturnBtnRef = useRef<HTMLButtonElement | null>(null);
   const boundariesCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const hostTokenInputRef = useRef<HTMLInputElement | null>(null);
@@ -378,11 +379,22 @@ export function App(): React.JSX.Element {
         fenced: false,
         checkInOpen: isRunningOrPaused ? prev.checkInOpen : false,
       }));
+    } else {
+      setFocusSession((prev) =>
+        prev.active || prev.paused || prev.checkInOpen
+          ? { ...prev, active: false, paused: false, checkInOpen: false }
+          : prev,
+      );
     }
+    supportSessionIdRef.current = snap.support_playback?.active
+      ? snap.support_playback.session_id
+      : null;
     if (snap.quiet_policy) {
       const sc = snap.quiet_policy.scope;
       if (sc === 'none' || sc === 'focus' || sc === 'all') {
         setQuietScope(sc);
+      } else if (sc === 'optional') {
+        setQuietScope('focus');
       }
     }
     setCheckpoints(snap.checkpoints ?? []);
@@ -416,10 +428,30 @@ export function App(): React.JSX.Element {
     setQuietRestOpen(true);
   }, []);
 
+  const stopHostSupportIfActive = useCallback((): void => {
+    const activeSupportId = supportSessionIdRef.current;
+    supportSessionIdRef.current = null;
+    if (!hostClient || !activeSupportId) return;
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        activeSupportId,
+      );
+    const stopTargetId = isUuid ? activeSupportId : crypto.randomUUID();
+    void hostClient
+      .dispatchCommand(
+        'support.stop',
+        { kind: 'support_session', id: stopTargetId },
+        { kind: 'absent' },
+        {},
+      )
+      .catch(() => undefined);
+  }, [hostClient]);
+
   const closeQuietRestModal = useCallback((): void => {
+    stopHostSupportIfActive();
     setQuietRestOpen(false);
     modalOpenerRef.current?.focus();
-  }, []);
+  }, [stopHostSupportIfActive]);
 
   const openBoundariesModal = useCallback((): void => {
     if (document.activeElement instanceof HTMLElement) {
@@ -855,33 +887,91 @@ export function App(): React.JSX.Element {
     setStatusMessage(`Quiet boundary set to "${nextScope}" (focus prompts and reminders kept distinct · UX-009).`);
   }
 
-  function handlePauseAndGround(): void {
-    const wasActive = focusSession.active && !focusSession.paused;
+  async function handleContinueCheckIn(): Promise<void> {
+    if (!focusSession.paused) {
+      setFocusSession((prev) => ({ ...prev, checkInOpen: false }));
+      setStatusMessage('Continuing current focus block without extra reminders.');
+      return;
+    }
     const currentId = focusSession.id;
     const currentRev = focusSession.revision;
+    setFocusSession((prev) => ({
+      ...prev,
+      paused: false,
+      checkInOpen: false,
+      revision: prev.revision + 1,
+    }));
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'focus.resume',
+          { kind: 'focus_session', id: currentId },
+          { kind: 'revision', revision: currentRev },
+          {},
+        );
+        if (rep.outcome === 'committed' && rep.committed_revision !== undefined) {
+          setFocusSession((prev) => ({
+            ...prev,
+            revision: rep.committed_revision ?? prev.revision,
+          }));
+        }
+      } catch {
+        // Local device timer continues offline
+      }
+    }
+    setStatusMessage('Continuing current focus block without extra reminders.');
+  }
+
+  function handlePauseAndGround(): void {
+    const wasRunning = focusSession.active && !focusSession.paused;
+    const currentId = focusSession.id;
+    const currentRev = focusSession.revision;
+    const nextSupportId = crypto.randomUUID();
+    supportSessionIdRef.current = nextSupportId;
     setFocusSession((prev) =>
-      prev.active ? { ...prev, paused: true, checkInOpen: false, revision: prev.revision + 1 } : prev,
+      prev.active
+        ? {
+            ...prev,
+            paused: true,
+            checkInOpen: false,
+            revision: wasRunning ? prev.revision + 1 : prev.revision,
+          }
+        : prev,
     );
     openQuietRestModal();
     if (hostClient) {
-      if (wasActive) {
-        void hostClient
-          .dispatchCommand(
-            'focus.pause',
-            { kind: 'focus_session', id: currentId },
-            { kind: 'revision', revision: currentRev },
-            {},
-          )
-          .catch(() => undefined);
-      }
-      void hostClient
-        .dispatchCommand(
-          'support.start',
-          { kind: 'support_session', id: crypto.randomUUID() },
-          { kind: 'absent' },
-          { pack_id: 'pack.silent-rest.v1' },
-        )
-        .catch(() => undefined);
+      void (async () => {
+        try {
+          if (wasRunning) {
+            const pauseRep = await hostClient.dispatchCommand(
+              'focus.pause',
+              { kind: 'focus_session', id: currentId },
+              { kind: 'revision', revision: currentRev },
+              {},
+            );
+            if (pauseRep.outcome === 'rejected') {
+              return;
+            }
+            if (pauseRep.committed_revision !== undefined) {
+              setFocusSession((prev) => ({
+                ...prev,
+                revision: pauseRep.committed_revision ?? prev.revision,
+              }));
+            }
+          }
+          if (supportSessionIdRef.current !== nextSupportId) {
+            return;
+          }
+          await hostClient.dispatchCommand(
+            'support.start',
+            { kind: 'support_session', id: nextSupportId },
+            { kind: 'absent' },
+            { pack_id: 'pack.silent-rest.v1' },
+          );
+        } catch {
+          // Local Quiet Rest modal remains responsive offline
+        }
+      })();
     }
     setStatusMessage(
       'Pause & Ground active: Mindful timer paused first, reviewed low-input Quiet Rest opened (MND-014).',
@@ -894,6 +984,8 @@ export function App(): React.JSX.Element {
     const currentRev = focusSession.revision;
     if (quietRestOpen) {
       closeQuietRestModal();
+    } else {
+      stopHostSupportIfActive();
     }
     // MND-012: Unconditional local stop applies suppression fence immediately without waiting on network!
     setFocusSession({
@@ -1318,12 +1410,13 @@ export function App(): React.JSX.Element {
     if (hostClient) {
       try {
         const bkp = await hostClient.exportManagedBackup();
-        const rcpt = await hostClient.restoreManagedBackup(bkp);
-        await hydrateFromHost(hostClient);
+        const rcpt = await hostClient.verifyManagedBackup(bkp);
         setBackupReceipt(
-          `Watermarked Backup ${rcpt.backup_id} · Epoch ${rcpt.owner_epoch} · Watermark Gen ${rcpt.erasure_watermark} · Restored ${rcpt.restored_aggregates} aggregates · Fenced skipped: ${rcpt.skipped_fenced_targets} · Outbox quarantined: ${rcpt.quarantined_outbox_count} (PRV-017)`,
+          `Watermarked Backup ${rcpt.backup_id} (read-only rehearsal) · Epoch ${rcpt.owner_epoch} · Watermark Gen ${rcpt.erasure_watermark} · Restorable ${rcpt.restored_aggregates} aggregates · Fenced skipped: ${rcpt.skipped_fenced_targets} · Outbox would quarantine: ${rcpt.quarantined_outbox_count} (PRV-017)`,
         );
-        setStatusMessage('Exported & verified 14-day watermarked encrypted backup restore on Go host (PRV-017).');
+        setStatusMessage(
+          'Exported & verified 14-day watermarked encrypted backup on Go host without discarding live outbox writes (PRV-017).',
+        );
         return;
       } catch {
         // Offline local fallback
@@ -1607,10 +1700,7 @@ export function App(): React.JSX.Element {
                 <button
                   type="button"
                   className="ag-btn ag-btn-primary"
-                  onClick={() => {
-                    setFocusSession((prev) => ({ ...prev, paused: false, checkInOpen: false }));
-                    setStatusMessage('Continuing current focus block without extra reminders.');
-                  }}
+                  onClick={() => void handleContinueCheckIn()}
                 >
                   Continue
                 </button>

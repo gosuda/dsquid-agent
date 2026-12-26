@@ -49,6 +49,12 @@ export interface HostQuietPolicyWire {
   remote_status?: string;
 }
 
+export interface HostSupportPlaybackWire {
+  session_id: string;
+  pack_id: string;
+  active: boolean;
+}
+
 export interface HostSnapshotWire {
   owner_epoch: number;
   erasure_generation: number;
@@ -61,6 +67,7 @@ export interface HostSnapshotWire {
   memories: HostMemoryWire[];
   latest_proposal?: ReplanProposalRecord;
   active_focus?: HostFocusWire;
+  support_playback?: HostSupportPlaybackWire;
   quiet_policy?: HostQuietPolicyWire;
   ai_status: string;
 }
@@ -136,6 +143,7 @@ export interface HostBackupRestoreReceiptWire {
   skipped_fenced_targets: number;
   quarantined_outbox_count: number;
   restored_at: string;
+  rehearsal_only?: boolean;
 }
 
 // Restricts optional custom Go host base URLs to same-origin or loopback addresses
@@ -233,7 +241,33 @@ export class AgendaHostClient {
       headers: this.headers(),
       body: JSON.stringify(envelope),
     });
-    return (await res.json()) as HostCommandReply;
+    let raw: unknown;
+    try {
+      raw = await res.json();
+    } catch {
+      throw new Error(`Command endpoint returned non-JSON HTTP ${res.status}`);
+    }
+    const data = (raw ?? {}) as Partial<HostCommandReply> & {
+      error?: { code?: string; message?: string; field?: string };
+    };
+    if (
+      data.outcome === 'committed' ||
+      data.outcome === 'rejected' ||
+      data.outcome === 'pending_owner' ||
+      data.outcome === 'receipt_body_erased'
+    ) {
+      return data as HostCommandReply;
+    }
+    return {
+      schema_version: '1',
+      command_id: envelope.command_id,
+      outcome: 'rejected',
+      error: {
+        code: data.error?.code ?? `http_${res.status}`,
+        message: data.error?.message ?? `Host rejected command with HTTP ${res.status}`,
+        field: data.error?.field,
+      },
+    };
   }
 
   async askBounded(prompt: string, involvement: InvolvementMode): Promise<HostAssistReply> {
@@ -364,6 +398,18 @@ export class AgendaHostClient {
       throw new Error(`Managed backup export returned HTTP ${res.status}`);
     }
     return (await res.json()) as HostManagedBackupWire;
+  }
+
+  async verifyManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/verify`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(backup),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup verification returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostBackupRestoreReceiptWire;
   }
 
   async restoreManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
