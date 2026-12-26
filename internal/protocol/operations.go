@@ -30,6 +30,7 @@ const (
 	OpQuietSet       = "quiet.set"
 	OpEventCreate    = "event.create"
 	OpEventMove      = "event.move"
+	OpEventRSVP      = "event.rsvp"
 	OpBlockCreate    = "block.create"
 	OpBlockMove      = "block.move"
 	OpBlockDelete    = "block.delete"
@@ -243,9 +244,21 @@ func ValidateOperationPayload(env *CommandEnvelope, payloadMap map[string]any) (
 			"calendar_id": true, "title": true, "all_day": true, "start_at": true, "end_at": true,
 			"zone": true, "location": true, "public_notes": true, "private_prep_notes": true,
 			"availability": true, "visibility": true, "source": true,
+			"organizer_self": true, "attendee_status": true,
 		}
 		if err := requireAllowedFields(payloadMap, env.Operation, allowed); err != nil {
 			return nil, err
+		}
+		if rawOrg, has := payloadMap["organizer_self"]; has {
+			if _, ok := rawOrg.(bool); !ok {
+				return nil, domain.NewFieldError(domain.ErrInvalidInput, "payload.organizer_self", "organizer_self must be boolean")
+			}
+		}
+		if rawAtt, has := payloadMap["attendee_status"]; has {
+			att, ok := rawAtt.(string)
+			if !ok || (att != "accepted" && att != "tentative" && att != "declined") {
+				return nil, domain.NewFieldError(domain.ErrInvalidInput, "payload.attendee_status", "attendee_status must be accepted, tentative, or declined")
+			}
 		}
 		return payloadMap, nil
 
@@ -255,6 +268,23 @@ func ValidateOperationPayload(env *CommandEnvelope, payloadMap map[string]any) (
 		}
 		if err := requireAllowedFields(payloadMap, env.Operation, map[string]bool{"start_at": true, "end_at": true, "zone": true}); err != nil {
 			return nil, err
+		}
+		return payloadMap, nil
+
+	case OpEventRSVP:
+		if err := requireTargetAndPrecondition(env, "event", "revision"); err != nil {
+			return nil, err
+		}
+		// PRV-006 / CAL-007: Attendee RSVP accepts strictly {status} — never requiring or soliciting personal/health reasons!
+		if len(payloadMap) != 1 {
+			return nil, domain.NewFieldError(domain.ErrInvalidEnvelope, "payload", "event.rsvp requires exact {status}")
+		}
+		if err := requireAllowedFields(payloadMap, env.Operation, map[string]bool{"status": true}); err != nil {
+			return nil, err
+		}
+		status, ok := payloadMap["status"].(string)
+		if !ok || (status != "accepted" && status != "tentative" && status != "declined") {
+			return nil, domain.NewFieldError(domain.ErrInvalidInput, "payload.status", "status must be accepted, tentative, or declined")
 		}
 		return payloadMap, nil
 

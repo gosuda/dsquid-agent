@@ -40,7 +40,7 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   without plaintext search indexes (`PRV-007`), 10-class storage inventory
   (`PRV-001`), multi-phase scoped erasure preserving independent Library
   artifacts with `source_changed` markers (`PROD-001`, `PRV-004`, `PRV-014`),
-  watermarked encrypted backups (`PRV-017`), 7-day content-free local
+  watermarked encrypted backup export and transactional restore with erasure-fence preservation and outbox quarantine (`PRV-017`, `ARC-011`), restart-durable quiet boundaries and monotonic companion bundle revisions (`NOT-010`, `NOT-011`), 7-day content-free local
   diagnostics (`PRV-009`, `PRV-013`), and recurring task series
   materialization (`DOM-005`).
 - **Human schedule, iCalendar migration, paired bundles, and voluntary Mindful support** (`internal/calendar`, `internal/schedule`, `internal/planning`, `internal/focus`, `internal/support`, `internal/notify`):
@@ -72,20 +72,22 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   `/api/v1/schedule/import-preview`, `/api/v1/schedule/import-commit`,
   `/api/v1/schedule/import-undo`, `/api/v1/schedule/export.ics`,
   `/api/v1/archive/export`, `/api/v1/erasure`, `/api/v1/backups/export`,
+  `/api/v1/backups/restore`,
   `/api/v1/bundles/issue`, `/api/v1/plugins`, `/api/v1/plugins/invoke`, and
   `/api/v1/diagnostics`).
 - **Three accessible client surfaces** (`internal/tui`, `internal/gui`, `web/`):
   - **TUI** (`cmd/agenda-tui`): Zero-idle-FPS Bubble Tea v2 + Lipgloss v2
     terminal interface with invariant 4-surface navigation (`UX-001`), unlocked
-    in-memory task filter (`/`), resumption checkpoints (`C`), `Pause & Ground`
+    in-memory task filter (`/`), resumption checkpoints (`C`), zero-reason attendee RSVP (`y`), `Pause & Ground`
     (`z`), `G1` public research synthesis (`R`), sandboxed WASI preview1 pacing
-    proposals (`w`), compatibility/bundle/erasure inspector (`b`/`E`), and
+    proposals (`w`), compatibility/bundle/backup/erasure inspector (`b`/`B`/`E`), and
     `.ics` import/export rehearsal (`p`/`e`).
   - **Native desktop GUI** (`cmd/agenda-gui`): Immediate-mode Gio UI
     (`gioui.org`) desktop window with `>= 44dp` pointer targets (`UX-014`),
     unlocked in-memory task filtering, non-timer task `Start`, resumption
     checkpoints, `Pause & Ground`, `G1` public research synthesis, live WASI
-    pacing plugin execution, 7-day Android bundle issuance, scoped erasure, and
+    pacing plugin execution, zero-reason attendee RSVP cycling in Plans, 7-day Android bundle issuance,
+    watermarked encrypted backup restore verification, scoped erasure, and
     headless frame verification across light and dark modes (`UX-013`).
   - **Web client** (`web/`, served by `cmd/agenda`): React + Vite + Park UI +
     Valibot wire validation with WCAG 2.2 AA contrast, Forced Colors high
@@ -94,8 +96,8 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
     host pairing (`AgendaHostClient`) with automatic offline standalone core
     fallback, resumption checkpoints, Mindful *Why now* check-ins, `G1`
     research-to-brief builder, `X1` WASI pacing proposals, zero-reason attendee
-    RSVP, `.ics` import/export privacy checks, and multi-phase scoped erasure
-    receipts.
+    RSVP, live `.ics` import/commit/undo/export privacy checks, watermarked encrypted
+    backup verification, and multi-phase scoped erasure receipts.
 
 ## Run and verify
 

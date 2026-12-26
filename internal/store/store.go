@@ -144,6 +144,7 @@ type Store struct {
 	epochKey      []byte
 	activeEpoch   int64
 	erasureGen    int64
+	bundleRev     int64
 	retired       map[int64]bool
 	erasedTargets map[string]int64
 	focusMgr      *focus.Manager
@@ -153,7 +154,7 @@ type Store struct {
 }
 
 // Open initializes or opens a SQLite store (pass ":memory:" for ephemeral/test runs)
-// and reloads durable owner-epoch watermarks and erasure fences from SQLite.
+// and reloads durable owner-epoch watermarks, bundle revisions, quiet policies, and erasure fences.
 func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focus.MonotonicClock) (*Store, error) {
 	if len(contentKey) == 0 {
 		contentKey = make([]byte, 32)
@@ -179,6 +180,7 @@ func Open(dsn string, contentKey, epochHMACKey []byte, deviceID string, clk focu
 		epochKey:      epochHMACKey,
 		activeEpoch:   1,
 		erasureGen:    1,
+		bundleRev:     0,
 		retired:       make(map[int64]bool),
 		erasedTargets: make(map[string]int64),
 		focusMgr:      focus.NewManager(deviceID, clk),
@@ -206,6 +208,23 @@ func (s *Store) Notify() *notify.Engine    { return s.notifyEng }
 func (s *Store) ActiveEpoch() int64        { s.mu.Lock(); defer s.mu.Unlock(); return s.activeEpoch }
 func (s *Store) EpochHMACKey() []byte      { s.mu.Lock(); defer s.mu.Unlock(); return append([]byte(nil), s.epochKey...) }
 func (s *Store) ErasureGeneration() int64  { s.mu.Lock(); defer s.mu.Unlock(); return s.erasureGen }
+
+// NextBundleRevision increments and persists a strictly monotonic paired-device
+// schedule bundle revision in SQLite so process restarts never replay older bundle
+// revisions under the same owner epoch (NOT-011).
+func (s *Store) NextBundleRevision() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.bundleRev + 1
+	if _, err := s.db.Exec(`
+		INSERT INTO store_meta (key, int_val) VALUES ('bundle_revision', ?)
+		ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val
+	`, next); err != nil {
+		return 0, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+	s.bundleRev = next
+	return next, nil
+}
 
 func (s *Store) SetAIStatus(status string) {
 	s.mu.Lock()
@@ -328,6 +347,10 @@ func (s *Store) reloadPersistentState() error {
 			if v > s.erasureGen {
 				s.erasureGen = v
 			}
+		case "bundle_revision":
+			if v > s.bundleRev {
+				s.bundleRev = v
+			}
 		}
 	}
 	if rowErr := metaRows.Err(); rowErr != nil {
@@ -360,6 +383,24 @@ func (s *Store) reloadPersistentState() error {
 	}
 	if rowErr := fenceRows.Err(); rowErr != nil {
 		return domain.NewError(domain.ErrStorageUnavailable, rowErr.Error())
+	}
+
+	// Reload encrypted device quiet boundary across restarts if unexpired (UX-009, NOT-010).
+	var quietCT []byte
+	qErr := s.db.QueryRow(`SELECT ciphertext FROM aggregates WHERE kind = 'quiet_policy' AND id = 'device' AND tombstoned = 0`).Scan(&quietCT)
+	if qErr != nil && qErr != sql.ErrNoRows {
+		return domain.NewError(domain.ErrStorageUnavailable, qErr.Error())
+	}
+	if qErr == nil && len(quietCT) > 0 {
+		var qp notify.QuietPolicy
+		if decErr := s.vault.DecryptJSON("quiet_policy:device", quietCT, &qp); decErr != nil {
+			return decErr
+		}
+		if qp.Scope != "" && qp.Scope != notify.QuietNone {
+			if qp.Until == nil || time.Now().UTC().Before(*qp.Until) {
+				s.notifyEng.SetQuiet(qp.Scope, qp.Until, qp.UntilResumed, qp.RemoteStatus != "pending_remote_ack")
+			}
+		}
 	}
 	return nil
 }
