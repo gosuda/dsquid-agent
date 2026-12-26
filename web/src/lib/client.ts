@@ -37,6 +37,18 @@ export interface HostMemoryWire {
   source: string;
 }
 
+export interface HostFocusWire {
+  id: string;
+  revision: number;
+  state: 'running' | 'paused' | 'stopped' | 'completed';
+  duration_seconds: number;
+}
+
+export interface HostQuietPolicyWire {
+  scope: 'none' | 'focus' | 'optional' | 'all';
+  remote_status?: string;
+}
+
 export interface HostSnapshotWire {
   owner_epoch: number;
   erasure_generation: number;
@@ -48,6 +60,8 @@ export interface HostSnapshotWire {
   artifacts: HostArtifactWire[];
   memories: HostMemoryWire[];
   latest_proposal?: ReplanProposalRecord;
+  active_focus?: HostFocusWire;
+  quiet_policy?: HostQuietPolicyWire;
   ai_status: string;
 }
 
@@ -57,11 +71,71 @@ export interface HostCommandReply {
   outcome: 'committed' | 'rejected' | 'pending_owner' | 'receipt_body_erased';
   receipt_id?: string;
   committed_revision?: number;
+  fence_applied?: boolean;
   error?: {
     code: string;
     message: string;
     field?: string;
   };
+}
+
+export interface HostAssistReply {
+  involvement: InvolvementMode;
+  output_text: string;
+  checkable_basis?: string[];
+  unresolved?: string[];
+  trace_unit_id?: string;
+  execution_granted: boolean;
+}
+
+export interface HostICSImportPreviewWire {
+  preview_id: string;
+  import_source_id: string;
+  source_digest: string;
+  mapped_count: number;
+  duplicate_count: number;
+  entries: Array<{
+    uid: string;
+    component: string;
+    title: string;
+    status: string;
+    suppressed_effects?: string[];
+  }>;
+}
+
+export interface HostICSImportBatchWire {
+  batch_id: string;
+  preview_id: string;
+  created_task_ids: string[];
+  created_event_ids: string[];
+}
+
+export interface HostICSExportWire {
+  ics_content: string;
+  fidelity_report: {
+    exported_events: number;
+    excluded_private_prep_count: number;
+    excluded_recovery_block_count: number;
+  };
+}
+
+export interface HostManagedBackupWire {
+  backup_id: string;
+  owner_epoch: number;
+  erasure_watermark: number;
+  created_at: string;
+  expires_at: string;
+  encrypted_snapshot: string;
+}
+
+export interface HostBackupRestoreReceiptWire {
+  backup_id: string;
+  owner_epoch: number;
+  erasure_watermark: number;
+  restored_aggregates: number;
+  skipped_fenced_targets: number;
+  quarantined_outbox_count: number;
+  restored_at: string;
 }
 
 // Restricts optional custom Go host base URLs to same-origin or loopback addresses
@@ -162,6 +236,18 @@ export class AgendaHostClient {
     return (await res.json()) as HostCommandReply;
   }
 
+  async askBounded(prompt: string, involvement: InvolvementMode): Promise<HostAssistReply> {
+    const res = await fetch(`${this.baseUrl}/api/v1/assist`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ prompt, involvement }),
+    });
+    if (!res.ok) {
+      throw new Error(`Assist broker returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostAssistReply;
+  }
+
   async invokeWASIPacing(): Promise<{
     summary: string;
     placements: Array<{ start_at: string; end_at: string; reason: string }>;
@@ -213,6 +299,83 @@ export class AgendaHostClient {
       throw new Error(`Research broker returned HTTP ${res.status}`);
     }
     return (await res.json()) as HostArtifactWire;
+  }
+
+  async previewICSImport(importSourceId: string, icsContent: string): Promise<HostICSImportPreviewWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-preview`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        import_source_id: importSourceId,
+        ics_content: icsContent,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import preview returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSImportPreviewWire;
+  }
+
+  async commitICSImport(previewId: string, sourceDigest: string): Promise<HostICSImportBatchWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-commit`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        preview_id: previewId,
+        source_digest: sourceDigest,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import commit returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSImportBatchWire;
+  }
+
+  async undoICSImport(batchId: string): Promise<{ undone: boolean; batch_id: string }> {
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/import-undo`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ batch_id: batchId }),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS import undo returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as { undone: boolean; batch_id: string };
+  }
+
+  async exportSanitizedICS(busyOnly = true): Promise<HostICSExportWire> {
+    const flag = busyOnly ? '1' : '0';
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/export.ics?busy_only=${flag}`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`ICS export returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostICSExportWire;
+  }
+
+  async exportManagedBackup(): Promise<HostManagedBackupWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/export`, {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup export returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostManagedBackupWire;
+  }
+
+  async restoreManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/backups/restore`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(backup),
+    });
+    if (!res.ok) {
+      throw new Error(`Managed backup restore returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostBackupRestoreReceiptWire;
   }
 
   async executeScopedErasure(params: {

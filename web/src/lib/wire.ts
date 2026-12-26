@@ -88,6 +88,7 @@ export const CalendarEventSchema = v.object({
   organizer_self: v.boolean(),
   source: v.string(),
   source_state: v.string(),
+  attendee_status: v.optional(RSVPStateSchema),
   rsvp_status: v.optional(RSVPStateSchema),
   recurrence_scope: v.optional(v.picklist(['single', 'instance', 'following', 'series'])),
 });
