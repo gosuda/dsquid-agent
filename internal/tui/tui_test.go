@@ -78,9 +78,21 @@ func TestTUIInvariantNavigationDensityDisruptionResearchCheckpointWASIAndErasure
 		t.Fatalf("expected WASI pacing proposal & preserved diagnostics in Plans view, got:\n%s", wasiRender)
 	}
 
-	// Boundary inspector ('b') + multi-phase scoped erasure ('E')
+	// Zero-reason Attendee RSVP ('y') cycles accepted -> tentative on primary event (CAL-007, PRV-006)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m = updated.(Model)
+	if len(m.snap.Events) == 0 || m.snap.Events[0].AttendeeStatus != "tentative" {
+		t.Fatalf("expected primary event RSVP cycled to tentative via 'y', got %+v", m.snap.Events)
+	}
+
+	// Boundary inspector ('b') + Watermarked Backup ('B') + multi-phase scoped erasure ('E')
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
 	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'B', Text: "B"})
+	m = updated.(Model)
+	if !strings.Contains(m.RenderString(), "Watermarked Backup") {
+		t.Fatalf("expected Watermarked Backup summary in Library after 'B', got:\n%s", m.RenderString())
+	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'E', Text: "E"})
 	m = updated.(Model)
 	boundaryRender := m.RenderString()

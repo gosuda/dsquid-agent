@@ -80,6 +80,7 @@ type Model struct {
 	exportPreview     string
 	boundaryOpen      bool
 	bundleSummary     string
+	backupSummary     string
 	erasureSummary    string
 	compatMatrix      []calendar.CompatibilityEntry
 	statusBanner      string
@@ -158,6 +159,7 @@ func (m Model) handleCaptureKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusBanner = "Input canceled; existing records untouched."
 		}
 		return m, nil
+
 	case "enter":
 		text := m.capturePrompt
 		m.capturing = false
@@ -166,28 +168,31 @@ func (m Model) handleCaptureKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "ask":
 			m.runBoundedAsk(text)
 		case "search":
-			m.searchQuery = text
+			m.searchQuery = strings.TrimSpace(text)
 			m.cursor = 0
-			matched := m.visibleTasks()
-			m.statusBanner = fmt.Sprintf("Unlocked in-memory search (%q): %d task(s) matched (0 plaintext SQLite index persisted).", text, len(matched))
+			vt := m.visibleTasks()
+			m.statusBanner = fmt.Sprintf("Filtered unlocked tasks in memory for %q (%d match · 0 plaintext search index on disk).", m.searchQuery, len(vt))
 		case "checkpoint":
 			m.saveResumptionCheckpoint(text)
 		default:
 			m.saveImmediateCapture(text)
 		}
 		return m, nil
+
 	case "backspace":
-		runes := []rune(m.capturePrompt)
-		if len(runes) > 0 {
-			m.capturePrompt = string(runes[:len(runes)-1])
+		if len(m.capturePrompt) > 0 {
+			r := []rune(m.capturePrompt)
+			m.capturePrompt = string(r[:len(r)-1])
 		}
 		return m, nil
+
 	case "space":
 		m.capturePrompt += " "
 		return m, nil
+
 	default:
-		if len([]rune(key)) == 1 {
-			m.capturePrompt += key
+		if msg.Text != "" {
+			m.capturePrompt += msg.Text
 		}
 		return m, nil
 	}
@@ -198,7 +203,7 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c", "q":
 		return m, tea.Quit
 
-	// Invariant 4-surface navigation (UX-001)
+	// Invariant 4-surface primary navigation (UX-001)
 	case "1":
 		m.surface = SurfaceToday
 		m.cursor = 0
@@ -215,7 +220,7 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.surface = Surface((int(m.surface) + 1) % 4)
 		m.cursor = 0
 
-	// Cursor navigation without fine pointer control (UX-002, UX-014)
+	// List cursor navigation without auto-scroll animations (UX-007)
 	case "j", "down":
 		if m.cursor < m.maxCursor()-1 {
 			m.cursor++
@@ -308,6 +313,10 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toggleCompleteOrRestoreSelectedTask()
 		}
 
+	// Zero-reason Attendee RSVP cycling on primary calendar event (CAL-007, PRV-006)
+	case "y":
+		m.cyclePrimaryEventRSVP()
+
 	// Zero-guilt disruption controls (PROD-010, UX-006)
 	case "m":
 		m.triggerDisruption(planning.DisruptionMakeTodaySmaller)
@@ -336,9 +345,11 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		m.runWASIPacingProposal()
 
-	// Boundary, Compatibility Matrix, 7-Day Android Bundle & Scoped Erasure inspector (CAL-001, NOT-011, PRV-014)
+	// Boundary, Compatibility Matrix, 7-Day Android Bundle, Watermarked Backup & Scoped Erasure inspector (CAL-001, NOT-011, PRV-014, PRV-017)
 	case "b":
 		m.toggleBoundaryInspector()
+	case "B":
+		m.runWatermarkedBackupRehearsal()
 	case "E":
 		m.runScopedErasureRehearsal()
 
@@ -425,6 +436,33 @@ func (m *Model) saveResumptionCheckpoint(nextStep string) {
 	if rep.Outcome == protocol.OutcomeCommitted {
 		m.refreshSnapshot()
 		m.statusBanner = fmt.Sprintf("Saved resumption checkpoint for %q [accepted_by_owner · PROD-009].", targetTitle)
+	}
+}
+
+func (m *Model) cyclePrimaryEventRSVP() {
+	m.surface = SurfacePlans
+	if len(m.snap.Events) == 0 {
+		m.statusBanner = "No calendar invitations available for attendee RSVP."
+		return
+	}
+	ev := m.snap.Events[0]
+	nextStatus := "tentative"
+	switch ev.AttendeeStatus {
+	case "accepted":
+		nextStatus = "tentative"
+	case "tentative":
+		nextStatus = "declined"
+	default:
+		nextStatus = "accepted"
+	}
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"event.rsvp","target":{"kind":"event","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{"status":%q}}`,
+		uuid.NewString(), uuid.NewString(), ev.ID, ev.Revision, nextStatus)
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = fmt.Sprintf("Updated attendee RSVP on %q -> %s [0 personal or health justification required · PRV-006].", ev.Title, nextStatus)
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("RSVP refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -663,11 +701,15 @@ func (m *Model) toggleBoundaryInspector() {
 	m.surface = SurfaceLibrary
 	m.boundaryOpen = !m.boundaryOpen
 	if m.boundaryOpen {
+		rev, rErr := m.store.NextBundleRevision()
+		if rErr != nil {
+			rev = 1
+		}
 		bnd, err := m.store.Notify().IssueScheduleBundle(
-			"bnd-"+uuid.NewString()[:8],
+			fmt.Sprintf("bnd-%d", rev),
 			"linux-host",
 			m.store.ActiveEpoch(),
-			1,
+			rev,
 			1,
 			notify.MaxBundleCoverageDays,
 			m.store.EpochHMACKey(),
@@ -675,14 +717,35 @@ func (m *Model) toggleBoundaryInspector() {
 		)
 		if err == nil {
 			m.bundleSummary = fmt.Sprintf(
-				"7-Day Android Schedule Bundle %s · Epoch %d · Valid until %s · HMAC-SHA-256 %s… (Medical alarm promised: false)",
-				bnd.BundleID, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
+				"7-Day Android Schedule Bundle %s (rev %d) · Epoch %d · Valid until %s · HMAC-SHA-256 %s… (Medical alarm promised: false)",
+				bnd.BundleID, rev, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
 			)
 		}
-		m.statusBanner = "Opened Compatibility Matrix, 7-Day Android Bundle & Scoped Erasure Inspector (press 'E' to test scoped erasure)."
+		m.statusBanner = "Opened Compatibility Matrix, 7-Day Bundle, Watermarked Backup [B] & Scoped Erasure [E] Inspector."
 	} else {
 		m.statusBanner = "Closed boundary inspector."
 	}
+}
+
+func (m *Model) runWatermarkedBackupRehearsal() {
+	m.surface = SurfaceLibrary
+	m.boundaryOpen = true
+	bkp, err := m.store.ExportManagedBackup(14 * 24 * time.Hour)
+	if err != nil {
+		m.statusBanner = "Managed backup export failed: " + err.Error()
+		return
+	}
+	rcpt, rErr := m.store.RestoreManagedBackup(bkp, time.Now().UTC())
+	m.refreshSnapshot()
+	if rErr != nil {
+		m.statusBanner = "Managed backup restore quarantined: " + rErr.Error()
+		return
+	}
+	m.backupSummary = fmt.Sprintf(
+		"Watermarked Backup %s · Epoch %d · Watermark Gen %d · Restored %d aggregates · Fenced skipped: %d · Outbox quarantined: %d",
+		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
+	)
+	m.statusBanner = "Exported & verified 14-day watermarked encrypted backup restore (fences preserved, outbox quarantined · PRV-017)."
 }
 
 func (m *Model) runScopedErasureRehearsal() {

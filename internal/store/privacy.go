@@ -243,6 +243,18 @@ type ManagedBackup struct {
 	EncryptedSnapshot []byte `json:"encrypted_snapshot"`
 }
 
+// BackupRestoreReceipt reports a transactional encrypted backup restoration with
+// explicit erasure-fence preservation and outbox effect quarantine (PRV-017, ARC-011).
+type BackupRestoreReceipt struct {
+	BackupID               string `json:"backup_id"`
+	OwnerEpoch             int64  `json:"owner_epoch"`
+	ErasureWatermark       int64  `json:"erasure_watermark"`
+	RestoredAggregates     int    `json:"restored_aggregates"`
+	SkippedFencedTargets   int    `json:"skipped_fenced_targets"`
+	QuarantinedOutboxCount int    `json:"quarantined_outbox_count"`
+	RestoredAt             string `json:"restored_at"`
+}
+
 // ExportManagedBackup seals a backup envelope under the active vault key with an
 // explicit finite expiry shown at creation (PRV-009, PRV-019).
 func (s *Store) ExportManagedBackup(retention time.Duration) (ManagedBackup, error) {
@@ -274,24 +286,198 @@ func (s *Store) ExportManagedBackup(retention time.Duration) (ManagedBackup, err
 	}, nil
 }
 
+func (s *Store) validateAndDecryptBackupLocked(bkp ManagedBackup, now time.Time) (Snapshot, error) {
+	if s.vault.IsLocked() {
+		return Snapshot{}, domain.NewError(domain.ErrStorageUnavailable, "content key is locked; refusing backup decryption (PRV-008)")
+	}
+	if bkp.BackupID == "" || len(bkp.EncryptedSnapshot) == 0 {
+		return Snapshot{}, domain.NewError(domain.ErrInvalidInput, "managed backup requires backup_id and encrypted_snapshot")
+	}
+	if s.retired[bkp.OwnerEpoch] || bkp.OwnerEpoch != s.activeEpoch {
+		return Snapshot{}, domain.NewError(domain.ErrEpochRetired, "backup belongs to a retired owner epoch; quarantined until reviewed import")
+	}
+	if bkp.ErasureWatermark < s.erasureGen {
+		return Snapshot{}, domain.NewError(domain.ErrStateConflict, "backup predates current erasure watermark; quarantined to prevent resurrecting erased data")
+	}
+	exp, err := time.Parse(time.RFC3339, bkp.ExpiresAt)
+	if err != nil {
+		return Snapshot{}, domain.NewError(domain.ErrInvalidInput, "managed backup requires valid RFC3339 expires_at")
+	}
+	if !now.Before(exp) {
+		return Snapshot{}, domain.NewError(domain.ErrStateConflict, "managed backup has passed its declared expiry")
+	}
+	var snap Snapshot
+	if err := s.vault.DecryptJSON("backup:"+bkp.BackupID, bkp.EncryptedSnapshot, &snap); err != nil {
+		return Snapshot{}, err
+	}
+	return snap, nil
+}
+
 // VerifyBackupRestoreEligibility enforces PRV-017 / PRV-A11 / ARC-011: restoring a backup
 // from a retired owner epoch or with an older erasure watermark remains quarantined
 // rather than silently resurrecting deleted records or old effects.
 func (s *Store) VerifyBackupRestoreEligibility(bkp ManagedBackup, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_, err := s.validateAndDecryptBackupLocked(bkp, now)
+	return err
+}
 
-	if s.retired[bkp.OwnerEpoch] || bkp.OwnerEpoch != s.activeEpoch {
-		return domain.NewError(domain.ErrEpochRetired, "backup belongs to a retired owner epoch; quarantined until reviewed import")
+// RestoreManagedBackup atomically restores an eligible encrypted backup inside one
+// SQLite transaction while preserving all durable erasure fences/tombstones and
+// quarantining pending external outbox effects so provider writes or reminders never
+// replay silently on restore (PRV-017, PRV-A11, ARC-011).
+func (s *Store) RestoreManagedBackup(bkp ManagedBackup, now time.Time) (BackupRestoreReceipt, error) {
+	started := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	snap, err := s.validateAndDecryptBackupLocked(bkp, now)
+	if err != nil {
+		s.recordDiagnosticLocked("backup.restore", string(domain.CodeOf(err)), "v1", time.Since(started).Milliseconds(), now)
+		return BackupRestoreReceipt{}, err
 	}
-	if bkp.ErasureWatermark < s.erasureGen {
-		return domain.NewError(domain.ErrStateConflict, "backup predates current erasure watermark; quarantined to prevent resurrecting erased data")
+
+	tx, txErr := s.db.Begin()
+	if txErr != nil {
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, txErr.Error())
 	}
-	if exp, err := time.Parse(time.RFC3339, bkp.ExpiresAt); err == nil && !now.Before(exp) {
-		return domain.NewError(domain.ErrStateConflict, "managed backup has passed its declared expiry")
+	defer func() { _ = tx.Rollback() }()
+
+	// Quarantine any queued or admitted outbox effects so restoring state never silently triggers external writes (ARC-011, PRV-017).
+	qRes, qErr := tx.Exec(`UPDATE outbox_effects SET state = 'canceled', encrypted_payload = NULL WHERE state IN ('queued', 'admitted')`)
+	if qErr != nil {
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, qErr.Error())
 	}
-	var snap Snapshot
-	return s.vault.DecryptJSON("backup:"+bkp.BackupID, bkp.EncryptedSnapshot, &snap)
+	quarantinedCount, _ := qRes.RowsAffected()
+
+	// Collect tombstoned aggregate keys so tombstoned records can never be resurrected either.
+	tombstonedKeys := make(map[string]bool)
+	tRows, tErr := tx.Query(`SELECT kind, id FROM aggregates WHERE tombstoned = 1`)
+	if tErr != nil {
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, tErr.Error())
+	}
+	for tRows.Next() {
+		var k, id string
+		if sErr := tRows.Scan(&k, &id); sErr != nil {
+			_ = tRows.Close()
+			return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, sErr.Error())
+		}
+		tombstonedKeys[k+":"+id] = true
+	}
+	if rErr := tRows.Err(); rErr != nil {
+		_ = tRows.Close()
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, rErr.Error())
+	}
+	_ = tRows.Close()
+
+	// Clear live non-tombstoned user domain & post-backup import metadata before restoring snapshot,
+	// while preserving device-local quiet_policy so restore never unexpectedly un-quiets a device (NOT-010).
+	if _, delErr := tx.Exec(`
+		DELETE FROM aggregates
+		WHERE tombstoned = 0
+		  AND kind IN (
+			'task', 'goal', 'event', 'block', 'checkpoint', 'artifact', 'memory',
+			'rejected_priority', 'proposal', 'import_preview', 'import_batch', 'import_fingerprints'
+		  )
+	`); delErr != nil {
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, delErr.Error())
+	}
+
+	restored := 0
+	skipped := 0
+	nowUTC := now.UTC()
+
+	restoreOne := func(kind, id string, rev int64, val any) error {
+		key := kind + ":" + id
+		if _, fenced := s.erasedTargets[key]; fenced || tombstonedKeys[key] {
+			skipped++
+			return nil
+		}
+		if err := s.putAggregateTx(tx, kind, id, rev, false, val, nowUTC); err != nil {
+			return err
+		}
+		restored++
+		return nil
+	}
+
+	for _, tk := range snap.Tasks {
+		if err := restoreOne("task", tk.ID, tk.Revision, tk); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for _, g := range snap.Goals {
+		if err := restoreOne("goal", g.ID, g.Revision, g); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for _, ev := range snap.Events {
+		if err := restoreOne("event", ev.ID, ev.Revision, ev); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for _, blk := range snap.Blocks {
+		if err := restoreOne("block", blk.ID, blk.Revision, blk); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	isTargetFenced := func(key string) bool {
+		_, fenced := s.erasedTargets[key]
+		return fenced || tombstonedKeys[key]
+	}
+	for _, cp := range snap.Checkpoints {
+		if cp.TargetKind != "" && cp.TargetID != "" && isTargetFenced(cp.TargetKind+":"+cp.TargetID) {
+			skipped++
+			continue
+		}
+		if err := restoreOne("checkpoint", cp.ID, cp.Revision, cp); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for _, art := range snap.Artifacts {
+		if err := restoreOne("artifact", art.ID, art.Revision, art); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for _, mem := range snap.Memories {
+		if err := restoreOne("memory", mem.ID, mem.Revision, mem); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	for i, rp := range snap.RejectedPriorities {
+		rpID := rp.ID
+		if rpID == "" {
+			rpID = fmt.Sprintf("restored-rp-%d-%s", i, rp.ItemID)
+		}
+		if rp.ItemID != "" && (isTargetFenced("task:"+rp.ItemID) || isTargetFenced("event:"+rp.ItemID) || isTargetFenced("block:"+rp.ItemID)) {
+			skipped++
+			continue
+		}
+		if err := restoreOne("rejected_priority", rpID, 0, rp); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+	if snap.LatestProposal != nil {
+		if err := restoreOne("proposal", snap.LatestProposal.ID, 0, *snap.LatestProposal); err != nil {
+			return BackupRestoreReceipt{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return BackupRestoreReceipt{}, domain.NewError(domain.ErrStorageUnavailable, err.Error())
+	}
+
+	s.recordDiagnosticLocked("backup.restore", string(protocol.OutcomeCommitted), "v1", time.Since(started).Milliseconds(), nowUTC)
+
+	return BackupRestoreReceipt{
+		BackupID:               bkp.BackupID,
+		OwnerEpoch:             bkp.OwnerEpoch,
+		ErasureWatermark:       bkp.ErasureWatermark,
+		RestoredAggregates:     restored,
+		SkippedFencedTargets:   skipped,
+		QuarantinedOutboxCount: int(quarantinedCount),
+		RestoredAt:             nowUTC.Format(time.RFC3339),
+	}, nil
 }
 
 // DiagnosticEvent holds strictly allowlisted, content-free operational telemetry (PRV-013).

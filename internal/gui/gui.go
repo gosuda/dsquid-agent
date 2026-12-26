@@ -73,6 +73,7 @@ type UI struct {
 	icsUndoBtn     widget.Clickable
 	busyExportBtn  widget.Clickable
 	bundleBtn      widget.Clickable
+	backupBtn      widget.Clickable
 	erasureBtn     widget.Clickable
 	matrixBtn      widget.Clickable
 
@@ -83,6 +84,7 @@ type UI struct {
 	scrollList       widget.List
 	taskStartBtn     []widget.Clickable
 	taskToggleBtn    []widget.Clickable
+	eventRSVPBtn     []widget.Clickable
 	memForgetBtn     []widget.Clickable
 
 	lastReply       *dalgona.TurnResponse
@@ -91,6 +93,7 @@ type UI struct {
 	wasiSummary     string
 	exportSummary   string
 	bundleSummary   string
+	backupSummary   string
 	erasureStatus   string
 	showMatrix      bool
 	statusText      string
@@ -157,6 +160,9 @@ func (ui *UI) refresh() {
 		}
 		if len(ui.taskToggleBtn) < len(snap.Tasks) {
 			ui.taskToggleBtn = make([]widget.Clickable, len(snap.Tasks))
+		}
+		if len(ui.eventRSVPBtn) < len(snap.Events) {
+			ui.eventRSVPBtn = make([]widget.Clickable, len(snap.Events))
 		}
 		if len(ui.memForgetBtn) < len(snap.Memories) {
 			ui.memForgetBtn = make([]widget.Clickable, len(snap.Memories))
@@ -330,6 +336,9 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 	if ui.bundleBtn.Clicked(gtx) {
 		ui.runBundleIssuePreview()
 	}
+	if ui.backupBtn.Clicked(gtx) {
+		ui.runWatermarkedBackupPreview()
+	}
 	if ui.erasureBtn.Clicked(gtx) {
 		ui.runScopedErasurePreview()
 	}
@@ -355,6 +364,11 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 			ui.statusText = fmt.Sprintf("Updated %q (%s).", tk.Title, op)
 		}
 	}
+	for i := 0; i < len(ui.snap.Events) && i < len(ui.eventRSVPBtn); i++ {
+		if ui.eventRSVPBtn[i].Clicked(gtx) {
+			ui.cycleEventRSVP(ui.snap.Events[i])
+		}
+	}
 	for i := 0; i < len(ui.snap.Memories) && i < len(ui.memForgetBtn); i++ {
 		if ui.memForgetBtn[i].Clicked(gtx) {
 			mem := ui.snap.Memories[i]
@@ -364,6 +378,25 @@ func (ui *UI) processInteractions(gtx layout.Context) {
 			ui.refresh()
 			ui.statusText = "Forgot remembered fact and tombstoned ciphertext immediately."
 		}
+	}
+}
+
+func (ui *UI) cycleEventRSVP(ev domain.CalendarEvent) {
+	nextStatus := "tentative"
+	switch ev.AttendeeStatus {
+	case "accepted":
+		nextStatus = "tentative"
+	case "tentative":
+		nextStatus = "declined"
+	default:
+		nextStatus = "accepted"
+	}
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"event.rsvp","target":{"kind":"event","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{"status":%q}}`,
+		uuid.NewString(), uuid.NewString(), ev.ID, ev.Revision, nextStatus)
+	rep := ui.store.Dispatch(ui.auth, []byte(cmd))
+	ui.refresh()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		ui.statusText = fmt.Sprintf("Updated attendee RSVP for %q -> %s [0 personal reason required · PRV-006].", ev.Title, nextStatus)
 	}
 }
 
@@ -503,11 +536,15 @@ func (ui *UI) runWASIPacingProposal() {
 }
 
 func (ui *UI) runBundleIssuePreview() {
+	rev, rErr := ui.store.NextBundleRevision()
+	if rErr != nil {
+		rev = 1
+	}
 	bnd, err := ui.store.Notify().IssueScheduleBundle(
-		"gui-bnd-"+uuid.NewString()[:8],
+		fmt.Sprintf("gui-bnd-%d", rev),
 		"linux-host",
 		ui.store.ActiveEpoch(),
-		1,
+		rev,
 		1,
 		notify.MaxBundleCoverageDays,
 		ui.store.EpochHMACKey(),
@@ -515,11 +552,30 @@ func (ui *UI) runBundleIssuePreview() {
 	)
 	if err == nil {
 		ui.bundleSummary = fmt.Sprintf(
-			"7-Day Android Schedule Bundle %s · Epoch %d · Valid until %s · HMAC %s… (Medical alarm: false)",
-			bnd.BundleID, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
+			"7-Day Android Schedule Bundle %s (rev %d) · Epoch %d · Valid until %s · HMAC %s… (Medical alarm: false)",
+			bnd.BundleID, rev, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
 		)
 		ui.statusText = "Issued 7-day HMAC-SHA-256 paired Android reminder bundle (NOT-011)."
 	}
+}
+
+func (ui *UI) runWatermarkedBackupPreview() {
+	bkp, err := ui.store.ExportManagedBackup(14 * 24 * time.Hour)
+	if err != nil {
+		ui.statusText = "Backup export failed: " + err.Error()
+		return
+	}
+	rcpt, rErr := ui.store.RestoreManagedBackup(bkp, time.Now().UTC())
+	ui.refresh()
+	if rErr != nil {
+		ui.statusText = "Backup restore quarantined: " + rErr.Error()
+		return
+	}
+	ui.backupSummary = fmt.Sprintf(
+		"Watermarked Backup %s · Epoch %d · Watermark Gen %d · Restored: %d · Fenced skipped: %d · Outbox quarantined: %d",
+		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
+	)
+	ui.statusText = "Exported & verified 14-day watermarked encrypted backup restore (fences preserved · PRV-017)."
 }
 
 func (ui *UI) runScopedErasurePreview() {
@@ -767,7 +823,11 @@ func (ui *UI) layoutToday(gtx layout.Context) layout.Dimensions {
 		children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout))
 		children = append(children, layout.Rigid(ui.sectionTitle("SCHEDULE COMMITMENTS & PRIVATE BUFFERS (OPEN TIME IS NEVER DEBT)")))
 		for _, ev := range ui.snap.Events {
-			line := fmt.Sprintf("● Appointment  %s  (%s · %s)", ev.Title, ev.Source, ev.SourceState)
+			rsvpTag := ""
+			if ev.AttendeeStatus != "" {
+				rsvpTag = " · RSVP: " + ev.AttendeeStatus
+			}
+			line := fmt.Sprintf("● Appointment  %s  (%s · %s%s)", ev.Title, ev.Source, ev.SourceState, rsvpTag)
 			children = append(children, layout.Rigid(ui.bodyLine(line, ui.pal.Ink)))
 		}
 		for _, blk := range ui.snap.Blocks {
@@ -860,6 +920,46 @@ func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 			)
 		}
 
+		children = append(children, layout.Rigid(ui.sectionTitle("COMMITMENTS, ZERO-REASON RSVP & OWNED TIME BLOCKS ("+guiPlanViews[ui.plansIdx]+" VIEW)")))
+		for i, ev := range ui.snap.Events {
+			idx := i
+			event := ev
+			rsvp := event.AttendeeStatus
+			if rsvp == "" {
+				rsvp = "accepted"
+			}
+			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, ui.bodyLine(
+							fmt.Sprintf("● Appointment %s–%s · %s [%s · %s · RSVP: %s]",
+								guiShortTime(event.StartAt), guiShortTime(event.EndAt), event.Title, event.Source, event.SourceState, rsvp),
+							ui.pal.Ink,
+						)),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(ui.touchButton(&ui.eventRSVPBtn[idx], "Cycle RSVP (0 Reason)", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+					)
+				})
+			}))
+		}
+		for _, blk := range ui.snap.Blocks {
+			guard := "Owned flexible"
+			if blk.Protected || blk.Role == domain.BlockRoleRecovery {
+				guard = "Protected recovery"
+			} else if blk.Pinned {
+				guard = "Pinned buffer"
+			}
+			children = append(children, layout.Rigid(ui.bodyLine(
+				fmt.Sprintf("◇ Block (%s) %s–%s · %s [%s]",
+					blk.Role, guiShortTime(blk.StartAt), guiShortTime(blk.EndAt), blk.Title, guard),
+				ui.pal.SecondaryInk,
+			)))
+		}
+
+		children = append(children,
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(ui.sectionTitle("GOALS & DEFINITION OF ENOUGH")),
+		)
 		for _, g := range ui.snap.Goals {
 			children = append(children, layout.Rigid(ui.bodyLine(
 				fmt.Sprintf("Goal [%s]: %s — Enough: %s", g.State, g.Title, g.DefinitionOfEnough), ui.pal.Ink)))
@@ -883,7 +983,7 @@ func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 		}
 		children = append(children,
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
-			layout.Rigid(ui.sectionTitle("ICALENDAR (.ICS) MIGRATION, PAIRED BUNDLE & SCOPED ERASURE")),
+			layout.Rigid(ui.sectionTitle("ICALENDAR (.ICS) MIGRATION, PAIRED BUNDLE, BACKUP & SCOPED ERASURE")),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				row := []layout.FlexChild{
 					layout.Rigid(ui.touchButton(&ui.icsImportBtn, "Import .ics Rehearsal", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
@@ -891,6 +991,8 @@ func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 					layout.Rigid(ui.touchButton(&ui.busyExportBtn, "Preview Sanitized Busy Export", theme.MustNRGBA(ui.pal.Accent), theme.MustNRGBA(ui.pal.Surface))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(ui.touchButton(&ui.bundleBtn, "Issue 7-Day Android Bundle", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(ui.touchButton(&ui.backupBtn, "Watermarked Backup", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(ui.touchButton(&ui.erasureBtn, "Scoped Erasure (Chat)", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
@@ -910,6 +1012,9 @@ func (ui *UI) layoutLibrary(gtx layout.Context) layout.Dimensions {
 		}
 		if ui.bundleSummary != "" {
 			children = append(children, layout.Rigid(ui.bodyLine(ui.bundleSummary, ui.pal.SecondaryInk)))
+		}
+		if ui.backupSummary != "" {
+			children = append(children, layout.Rigid(ui.bodyLine(ui.backupSummary, ui.pal.SecondaryInk)))
 		}
 		if ui.erasureStatus != "" {
 			children = append(children, layout.Rigid(ui.bodyLine(ui.erasureStatus, ui.pal.SecondaryInk)))
@@ -1034,4 +1139,11 @@ func (ui *UI) bodyLine(s string, hex string) layout.Widget {
 		b.Color = theme.MustNRGBA(hex)
 		return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, b.Layout)
 	}
+}
+
+func guiShortTime(iso string) string {
+	if len(iso) >= 16 {
+		return iso[11:16]
+	}
+	return iso
 }
