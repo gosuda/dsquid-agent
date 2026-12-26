@@ -40,7 +40,7 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   without plaintext search indexes (`PRV-007`), 10-class storage inventory
   (`PRV-001`), multi-phase scoped erasure preserving independent Library
   artifacts with `source_changed` markers (`PROD-001`, `PRV-004`, `PRV-014`),
-  watermarked encrypted backup export and transactional restore with erasure-fence preservation and outbox quarantine (`PRV-017`, `ARC-011`), restart-durable quiet boundaries and monotonic companion bundle revisions (`NOT-010`, `NOT-011`), 7-day content-free local
+  AEAD-authenticated watermarked encrypted backup export, read-only verification rehearsal, and transactional restore with erasure-fence preservation and outbox quarantine (`PRV-017`, `ARC-011`), restart-durable quiet boundaries and atomic monotonic companion bundle revisions (`NOT-010`, `NOT-011`), 7-day content-free local
   diagnostics (`PRV-009`, `PRV-013`), and recurring task series
   materialization (`DOM-005`).
 - **Human schedule, iCalendar migration, paired bundles, and voluntary Mindful support** (`internal/calendar`, `internal/schedule`, `internal/planning`, `internal/focus`, `internal/support`, `internal/notify`):
@@ -50,7 +50,7 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   published compatibility matrix (`CAL-001`), side-effect-free RFC 5545 `.ics`
   import previews (`VALARM`, `ATTENDEE`, and `ATTACH` suppressed, `CAL-017`)
   with undoable batch receipts (`DOM-013`), sanitized `Busy` exports and
-  complete portable departure archives (`CAL-018`, `PRV-019`), zero-explanation
+  complete portable departure archives (`CAL-018`, `PRV-019`) including headless owner-only (`0600`) CLI export flags (`-export-archive`, `-export-ics`), zero-explanation
   disruption controls (*Make today smaller*, *I'm running late*, *Something
   changed*) protecting recovery blocks (`PROD-010`), monotonic device-owned
   Mindful sessions with `Pause & Ground` (`MND-014`) and immediate local
@@ -78,26 +78,26 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
 - **Three accessible client surfaces** (`internal/tui`, `internal/gui`, `web/`):
   - **TUI** (`cmd/agenda-tui`): Zero-idle-FPS Bubble Tea v2 + Lipgloss v2
     terminal interface with invariant 4-surface navigation (`UX-001`), unlocked
-    in-memory task filter (`/`), resumption checkpoints (`C`), zero-reason attendee RSVP (`y`), `Pause & Ground`
+    in-memory task filter (`/`), no-shame task `Start`/`Pause`/`Drop`/`Restore` (`s`/`P`/`D`/`x`), resumption checkpoints (`C`), drag-free keyboard block shifts and protected recovery buffers (`-`/`+`/`N`/`U`), goal transitions (`G`), zero-reason attendee RSVP (`y`), `Pause & Ground`
     (`z`), `G1` public research synthesis (`R`), sandboxed WASI preview1 pacing
-    proposals (`w`), compatibility/bundle/backup/erasure inspector (`b`/`B`/`E`), and
+    proposals (`w`), explicit accommodation memory authoring and forgetting (`M`/`F`), compatibility/bundle/backup/restore/erasure inspector (`b`/`B`/`L`/`E`), and
     `.ics` import/export rehearsal (`p`/`e`).
   - **Native desktop GUI** (`cmd/agenda-gui`): Immediate-mode Gio UI
     (`gioui.org`) desktop window with `>= 44dp` pointer targets (`UX-014`),
-    unlocked in-memory task filtering, non-timer task `Start`, resumption
-    checkpoints, `Pause & Ground`, `G1` public research synthesis, live WASI
-    pacing plugin execution, zero-reason attendee RSVP cycling in Plans, 7-day Android bundle issuance,
-    watermarked encrypted backup restore verification, scoped erasure, and
+    unlocked in-memory task filtering, non-timer task `Start` plus no-shame `Pause` and `Drop (0 Penalty)`, resumption
+    checkpoints, `Pause & Ground`, `G1` public research synthesis, 4-mode *Plans* views (`List`, `Day`, `Week`, `Month`) with drag-free `-15m`/`+15m` block controls and `+ 30m Protected Recovery`, goal retirement/reactivation, live WASI
+    pacing plugin execution, zero-reason attendee RSVP cycling, explicit accommodation memory authoring and forgetting, 7-day Android bundle issuance,
+    read-only watermarked backup verification and explicit live restoration, scoped erasure, and
     headless frame verification across light and dark modes (`UX-013`).
   - **Web client** (`web/`, served by `cmd/agenda`): React + Vite + Park UI +
     Valibot wire validation with WCAG 2.2 AA contrast, Forced Colors high
     contrast and responsive table reflow containers, zero automatic motion,
-    roving-focus WAI-ARIA tabs and modal dialogs, live Bearer-authenticated Go
-    host pairing (`AgendaHostClient`) with automatic offline standalone core
-    fallback, resumption checkpoints, Mindful *Why now* check-ins, `G1`
-    research-to-brief builder, `X1` WASI pacing proposals, zero-reason attendee
-    RSVP, live `.ics` import/commit/undo/export privacy checks, watermarked encrypted
-    backup verification, and multi-phase scoped erasure receipts.
+    roving-focus WAI-ARIA tabs and modal dialogs, complete Bearer-authenticated Go
+    host pairing (`AgendaHostClient` across all 19 `/api/v1/*` routes) with automatic offline standalone core
+    fallback, no-shame task `Start`/`Pause`/`Drop`/`Restore`, resumption checkpoints, Mindful *Why now* check-ins, `G1`
+    research-to-brief builder, 4-mode *Plans* (`List`, `Day` timeline, `Week` horizon, `Month` overview) with drag-free `-15m`/`+15m` block controls and `+ 30m Protected Recovery`, `X1` WASI pacing proposals, zero-reason attendee
+    RSVP, explicit accommodation memory authoring, live `.ics` import/commit/undo/export privacy checks, complete `agenda-archive-v1` departure archive export, watermarked encrypted
+    backup read-only verification + explicit live restoration, 7-day content-free diagnostics inspection, and multi-phase scoped erasure receipts.
 
 ## Run and verify
 
@@ -137,7 +137,7 @@ uv run ruff format --check .
 uv run pyright
 ```
 
-Go core, WASI plugin host, TUI, and native Gio GUI (pass `-db agenda.sqlite` on
+Go core, WASI plugin host, TUI, native Gio GUI, and headless `0600` departure archive / `.ics` CLI exports (pass `-db agenda.sqlite` on
 any surface to share the encrypted store via `agenda.sqlite.keys`):
 
 ```sh
@@ -145,6 +145,7 @@ go test -count=1 -race ./...
 go run ./cmd/agenda-tui -db agenda.sqlite
 go run ./cmd/agenda-gui -db agenda.sqlite
 AGENDA_OWNER_TOKEN="$(openssl rand -hex 32)" go run ./cmd/agenda -addr 127.0.0.1:8480 -db agenda.sqlite
+go run ./cmd/agenda -db agenda.sqlite -export-archive departure-archive.json -export-ics busy-schedule.ics -busy-only
 ```
 
 Web client:

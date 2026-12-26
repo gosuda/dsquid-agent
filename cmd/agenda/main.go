@@ -1,10 +1,12 @@
-// Command agenda runs Agenda's authoritative local HTTP server and serves the
-// signed React + Vite + Park UI Web client.
+// Command agenda runs Agenda's authoritative local HTTP server, serves the
+// signed React + Vite + Park UI Web client, and supports headless owner-only
+// (0600) departure archive and sanitized iCalendar (.ics) exports (PROD-006, CAL-018, PRV-019).
 package main
 
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -84,17 +86,51 @@ func persistEphemeralOwnerTokenFile(dsn, token string) (string, bool, error) {
 	return tmpPath, true, nil
 }
 
+// runHeadlessPortabilityExport writes an owner-only (0600) JSON departure archive
+// and/or RFC 5545 .ics export when requested via CLI flags without binding a port
+// or exposing live credentials (PROD-006, CAL-018, PRV-013, PRV-019).
+func runHeadlessPortabilityExport(st *store.Store, archivePath, icsPath string, busyOnly bool, out io.Writer) (bool, error) {
+	archDest := strings.TrimSpace(archivePath)
+	icsDest := strings.TrimSpace(icsPath)
+	if archDest == "" && icsDest == "" {
+		return false, nil
+	}
+	arch, err := st.BuildPortableArchive(busyOnly)
+	if err != nil {
+		return true, fmt.Errorf("build portable archive: %w", err)
+	}
+	if archDest != "" {
+		encoded, mErr := json.MarshalIndent(arch, "", "  ")
+		if mErr != nil {
+			return true, fmt.Errorf("encode portable archive: %w", mErr)
+		}
+		encoded = append(encoded, '\n')
+		if wErr := store.WriteOwnerOnlyFileAtomic(archDest, encoded); wErr != nil {
+			return true, fmt.Errorf("write portable archive %q: %w", archDest, wErr)
+		}
+		_, _ = fmt.Fprintf(out, "Exported portable departure archive (%s · live_secrets_included=%v · quarantined_effects=%d) to %s\n",
+			arch.ArchiveFormatVersion, arch.LiveSecretsIncluded, arch.QuarantinedEffects, archDest)
+	}
+	if icsDest != "" {
+		if wErr := store.WriteOwnerOnlyFileAtomic(icsDest, []byte(arch.ICSExport.ICSContent)); wErr != nil {
+			return true, fmt.Errorf("write iCalendar export %q: %w", icsDest, wErr)
+		}
+		rep := arch.ICSExport.FidelityReport
+		_, _ = fmt.Fprintf(out, "Exported iCalendar (.ics) schedule (busy_only=%v · events=%d · private_prep_excluded=%d · recovery_excluded=%d) to %s\n",
+			busyOnly, rep.ExportedEvents, rep.ExcludedPrivatePrepCount, rep.ExcludedRecoveryBlockCount, icsDest)
+	}
+	return true, nil
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8480", "Local listen address (non-loopback requires explicit AGENDA_OWNER_TOKEN)")
 	dsn := flag.String("db", "agenda.sqlite", "Encrypted SQLite store path (or :memory:)")
 	webDir := flag.String("web-dir", "web/dist", "Built static Web UI bundle path")
 	seed := flag.Bool("seed-demo", true, "Seed synthetic neurodivergent-ergonomic demo records when empty")
+	exportArchive := flag.String("export-archive", "", "Write complete 0600 JSON departure archive to path and exit (PRV-019)")
+	exportICS := flag.String("export-ics", "", "Write 0600 RFC 5545 .ics calendar export to path and exit (CAL-018)")
+	busyOnly := flag.Bool("busy-only", true, "Sanitize exported .ics appointments as generic Busy blocks (UX-011)")
 	flag.Parse()
-
-	token, generatedEphemeral, err := resolveOwnerToken(*addr, os.Getenv("AGENDA_OWNER_TOKEN"))
-	if err != nil {
-		log.Fatal(err)
-	}
 
 	contentKey, epochKey, err := store.ResolveOrCreateLocalKeyring(*dsn, os.Getenv("AGENDA_CONTENT_KEY"), os.Getenv("AGENDA_EPOCH_KEY"))
 	if err != nil {
@@ -111,6 +147,18 @@ func main() {
 		if fresh, err := st.IsFreshEmptyWorkspace(); err == nil && fresh {
 			st.SeedSyntheticDemo()
 		}
+	}
+
+	if exported, expErr := runHeadlessPortabilityExport(st, *exportArchive, *exportICS, *busyOnly, os.Stdout); exported {
+		if expErr != nil {
+			log.Fatal(expErr)
+		}
+		return
+	}
+
+	token, generatedEphemeral, err := resolveOwnerToken(*addr, os.Getenv("AGENDA_OWNER_TOKEN"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	dal := dalgona.NewAdapter("")

@@ -567,3 +567,67 @@ func TestManagedBackupAEADAuthenticationRehearsalImportPreservationAndSharedDBBu
 		t.Fatalf("expected restored ICS batch undo to succeed cleanly, got %v", uErr)
 	}
 }
+
+func TestStorePreconditionAndIntervalHardeningOnCreateAndSaveMutations(t *testing.T) {
+	st, err := Open(":memory:", nil, nil, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	auth := protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: 1, LocalOwner: true}
+
+	// 1. event.create & block.create must reject invalid time intervals and unknown roles/sources
+	badCases := []struct {
+		name string
+		raw  string
+		want domain.ErrorCode
+	}{
+		{
+			name: "event.create reversed timestamps",
+			raw:  `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004001","idempotency_key":"20000000-0000-4000-8000-000000004001","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000004001"},"precondition":{"kind":"absent"},"payload":{"title":"Reversed","start_at":"2026-12-26T15:00:00+09:00","end_at":"2026-12-26T14:00:00+09:00"}}`,
+			want: domain.ErrInvalidInput,
+		},
+		{
+			name: "event.create non-RFC3339 timestamp",
+			raw:  `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004002","idempotency_key":"20000000-0000-4000-8000-000000004002","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000004002"},"precondition":{"kind":"absent"},"payload":{"title":"Bad Time","start_at":"not-a-timestamp","end_at":"2026-12-26T14:00:00+09:00"}}`,
+			want: domain.ErrInvalidLocalTime,
+		},
+		{
+			name: "block.create invalid role",
+			raw:  `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004003","idempotency_key":"20000000-0000-4000-8000-000000004003","operation":"block.create","target":{"kind":"block","id":"50000000-0000-4000-8000-000000004003"},"precondition":{"kind":"absent"},"payload":{"title":"Bad Role","role":"surveillance","start_at":"2026-12-26T10:00:00+09:00","end_at":"2026-12-26T10:30:00+09:00"}}`,
+			want: domain.ErrInvalidInput,
+		},
+		{
+			name: "memory.save whitespace-only statement",
+			raw:  `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004004","idempotency_key":"20000000-0000-4000-8000-000000004004","operation":"memory.save","target":{"kind":"memory","id":"90000000-0000-4000-8000-000000004004"},"precondition":{"kind":"absent"},"payload":{"statement":"   "}}`,
+			want: domain.ErrInvalidInput,
+		},
+		{
+			name: "priority.reject blank item_id",
+			raw:  `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004005","idempotency_key":"20000000-0000-4000-8000-000000004005","operation":"priority.reject","target":{"kind":"rejected_priority","id":"95000000-0000-4000-8000-000000004005"},"precondition":{"kind":"absent"},"payload":{"item_id":"  "}}`,
+			want: domain.ErrInvalidInput,
+		},
+	}
+	for _, tc := range badCases {
+		rep := st.Dispatch(auth, []byte(tc.raw))
+		if rep.Outcome != protocol.OutcomeRejected || rep.Error == nil || rep.Error.Code != tc.want {
+			t.Fatalf("%s: expected rejected %s, got %+v", tc.name, tc.want, rep)
+		}
+	}
+
+	// 2. artifact.save & checkpoint.save enforce absent vs revision preconditions cleanly
+	artCreate := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004010","idempotency_key":"20000000-0000-4000-8000-000000004010","operation":"artifact.save","target":{"kind":"artifact","id":"70000000-0000-4000-8000-000000004010"},"precondition":{"kind":"absent"},"payload":{"kind":"draft","title":"Initial Draft","body":"v0"}}`
+	if rep := st.Dispatch(auth, []byte(artCreate)); rep.Outcome != protocol.OutcomeCommitted {
+		t.Fatalf("expected initial artifact.save committed, got %+v", rep)
+	}
+	// Duplicate absent precondition on same ID must fail with already_exists instead of overwriting!
+	artDupAbsent := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004011","idempotency_key":"20000000-0000-4000-8000-000000004011","operation":"artifact.save","target":{"kind":"artifact","id":"70000000-0000-4000-8000-000000004010"},"precondition":{"kind":"absent"},"payload":{"kind":"draft","title":"Overwrite Attempt","body":"v1"}}`
+	if rep := st.Dispatch(auth, []byte(artDupAbsent)); rep.Outcome != protocol.OutcomeRejected || rep.Error.Code != domain.ErrAlreadyExists {
+		t.Fatalf("expected duplicate absent artifact.save rejected with already_exists, got %+v", rep)
+	}
+	// Revisioned update at revision 0 succeeds and advances revision to 1
+	artUpdate := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004012","idempotency_key":"20000000-0000-4000-8000-000000004012","operation":"artifact.save","target":{"kind":"artifact","id":"70000000-0000-4000-8000-000000004010"},"precondition":{"kind":"revision","revision":0},"payload":{"kind":"draft","title":"Updated Draft","body":"v1"}}`
+	if rep := st.Dispatch(auth, []byte(artUpdate)); rep.Outcome != protocol.OutcomeCommitted || *rep.CommittedRevision != 1 {
+		t.Fatalf("expected revisioned artifact.save committed at rev 1, got %+v", rep)
+	}
+}
