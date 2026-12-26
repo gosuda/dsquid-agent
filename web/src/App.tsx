@@ -16,6 +16,8 @@ import {
   AgendaHostClient,
   validateLocalHostBaseUrl,
   type HostCheckpointRecord,
+  type HostManagedBackupWire,
+  type HostTimelineEntryWire,
 } from './lib/client';
 
 type SurfaceKey = 'today' | 'conversations' | 'plans' | 'library';
@@ -58,6 +60,16 @@ const COMPATIBILITY_MATRIX = [
     google: 'Confirmed projection + fidelity report',
     limits: 'Imports suppress VALARM, ATTENDEE mail, and remote ATTACH fetches; archives omit live tokens.',
   },
+] as const;
+
+const WEEK_HORIZON_DAYS = [
+  { date: '2026-12-21', label: 'Mon Dec 21' },
+  { date: '2026-12-22', label: 'Tue Dec 22' },
+  { date: '2026-12-23', label: 'Wed Dec 23' },
+  { date: '2026-12-24', label: 'Thu Dec 24' },
+  { date: '2026-12-25', label: 'Fri Dec 25' },
+  { date: '2026-12-26', label: 'Sat Dec 26' },
+  { date: '2026-12-27', label: 'Sun Dec 27' },
 ] as const;
 
 const INITIAL_TASKS: TaskRecord[] = [
@@ -234,6 +246,111 @@ interface ErasureReceiptView {
   markedArtifacts: number;
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+// Shifts an RFC3339 timestamp by deltaMinutes while preserving its original
+// UTC ('Z') or numeric ('±HH:MM') wall-clock offset (CAL-003, UX-002).
+export function shiftRfc3339PreservingOffset(iso: string, deltaMinutes: number): string | null {
+  const epochMs = Date.parse(iso);
+  if (Number.isNaN(epochMs)) {
+    return null;
+  }
+  const shiftedMs = epochMs + deltaMinutes * 60_000;
+  let offsetMinutes = 0;
+  let suffix = 'Z';
+  const offsetMatch = /([+-])(\d{2}):(\d{2})$/.exec(iso);
+  if (offsetMatch) {
+    const sign = offsetMatch[1] === '-' ? -1 : 1;
+    const hh = Number(offsetMatch[2]);
+    const mm = Number(offsetMatch[3]);
+    offsetMinutes = sign * (hh * 60 + mm);
+    suffix = `${offsetMatch[1]}${offsetMatch[2]}:${offsetMatch[3]}`;
+  }
+  const wall = new Date(shiftedMs + offsetMinutes * 60_000);
+  const y = wall.getUTCFullYear();
+  const m = pad2(wall.getUTCMonth() + 1);
+  const d = pad2(wall.getUTCDate());
+  const hh = pad2(wall.getUTCHours());
+  const mm = pad2(wall.getUTCMinutes());
+  const ss = pad2(wall.getUTCSeconds());
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}${suffix}`;
+}
+
+function buildLocalTimeline(
+  events: CalendarEventRecord[],
+  blocks: TimeBlockRecord[],
+  tasks: TaskRecord[],
+  includeStaleWindow: boolean,
+): HostTimelineEntryWire[] {
+  const entries: HostTimelineEntryWire[] = [];
+  for (const ev of events) {
+    entries.push({
+      id: ev.id,
+      kind: 'appointment',
+      title: ev.title,
+      start_at: ev.start_at,
+      end_at: ev.end_at,
+      zone: ev.zone,
+      all_day: false,
+      protected: false,
+      source_authority: ev.source,
+      sync_state: ev.source_state,
+      editable_by_owner: ev.source === 'native' || ev.organizer_self,
+    });
+  }
+  for (const blk of blocks) {
+    entries.push({
+      id: blk.id,
+      kind: 'time_block',
+      title: blk.title,
+      start_at: blk.start_at,
+      end_at: blk.end_at,
+      zone: blk.zone,
+      all_day: false,
+      block_role: blk.role,
+      protected: blk.protected || blk.role === 'recovery',
+      source_authority: 'agenda_private_block',
+      sync_state: 'accepted_by_owner',
+      editable_by_owner: true,
+      linked_id: blk.task_id ?? blk.linked_event_id,
+    });
+  }
+  for (const tk of tasks) {
+    if (tk.archived || tk.state === 'done' || tk.state === 'dropped' || !tk.deadline?.date) {
+      continue;
+    }
+    entries.push({
+      id: `deadline:${tk.id}`,
+      kind: 'task_deadline',
+      title: `${tk.title} (Deadline — distinct from work block)`,
+      start_at: tk.deadline.date,
+      all_day: true,
+      protected: false,
+      source_authority: 'agenda_task_deadline',
+      sync_state: 'accepted_by_owner',
+      editable_by_owner: true,
+      linked_id: tk.id,
+    });
+  }
+  if (includeStaleWindow) {
+    entries.push({
+      id: 'stale:google_calendar',
+      kind: 'stale_coverage',
+      title: 'Unverified coverage (google_calendar): Unverified offline interval — never treated as free time (PROD-012)',
+      start_at: '2026-12-25T18:00:00+09:00',
+      end_at: '2026-12-25T21:00:00+09:00',
+      all_day: false,
+      protected: false,
+      source_authority: 'google_calendar',
+      sync_state: 'source_stale',
+      editable_by_owner: false,
+    });
+  }
+  return entries.sort((a, b) => (a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0));
+}
+
 export function App(): React.JSX.Element {
   const [surface, setSurface] = useState<SurfaceKey>('today');
   const [themeMode, setThemeMode] = useState<'light' | 'dark'>('light');
@@ -260,11 +377,14 @@ export function App(): React.JSX.Element {
   const [goals, setGoals] = useState<GoalRecord[]>(INITIAL_GOALS);
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>(INITIAL_ARTIFACTS);
   const [checkpoints, setCheckpoints] = useState<HostCheckpointRecord[]>(INITIAL_CHECKPOINTS);
+  const [hostTimeline, setHostTimeline] = useState<HostTimelineEntryWire[] | null>(null);
 
   const [captureInput, setCaptureInput] = useState<string>('');
   const [captureError, setCaptureError] = useState<string>('');
   const [taskSearch, setTaskSearch] = useState<string>('');
   const [checkpointStepInput, setCheckpointStepInput] = useState<string>('');
+  const [memoryFactInput, setMemoryFactInput] = useState<string>('');
+  const [memoryError, setMemoryError] = useState<string>('');
   const [providerStaleBanner, setProviderStaleBanner] = useState<boolean>(false);
 
   const [focusSession, setFocusSession] = useState<{
@@ -327,19 +447,22 @@ export function App(): React.JSX.Element {
     neutralized: number;
   } | null>(null);
 
-  // Q1 Migration: iCalendar (.ics) side-effect-free import preview, undoable batch, and sanitized Busy export
+  // Q1 Migration: iCalendar (.ics) side-effect-free import preview, undoable batch, sanitized Busy export & Departure Archive
   const [icsRawText, setIcsRawText] = useState<string>(SAMPLE_ICS_INPUT);
   const [icsPreview, setIcsPreview] = useState<LocalImportPreview | null>(null);
   const [importedUIDs, setImportedUIDs] = useState<string[]>([]);
   const [lastImportEventId, setLastImportEventId] = useState<string | null>(null);
   const [lastImportBatchId, setLastImportBatchId] = useState<string | null>(null);
   const [exportPreviewText, setExportPreviewText] = useState<string>('');
+  const [departureArchiveSummary, setDepartureArchiveSummary] = useState<string>('');
 
-  // PRV Scoped Erasure, Watermarked Encrypted Backup & M1 7-Day Android Schedule Bundle
+  // PRV Scoped Erasure, Watermarked Encrypted Backup, M1 7-Day Android Schedule Bundle & Metadata Diagnostics
   const [erasureGen, setErasureGen] = useState<number>(1);
   const [erasureReceipt, setErasureReceipt] = useState<ErasureReceiptView | null>(null);
   const [bundleReceipt, setBundleReceipt] = useState<string>('');
   const [backupReceipt, setBackupReceipt] = useState<string>('');
+  const [lastVerifiedBackup, setLastVerifiedBackup] = useState<HostManagedBackupWire | null>(null);
+  const [diagnosticsSummary, setDiagnosticsSummary] = useState<string>('');
 
   const [memories, setMemories] = useState<Array<{ id: string; revision: number; statement: string; source: string }>>([
     {
@@ -420,6 +543,28 @@ export function App(): React.JSX.Element {
     );
     setProposal(snap.latest_proposal ?? null);
   }, []);
+
+  useEffect(() => {
+    if (!hostClient || surface !== 'plans' || plansView !== 'day') {
+      return;
+    }
+    let cancelled = false;
+    void hostClient
+      .fetchTimeline(providerStaleBanner ? 'google_calendar' : undefined)
+      .then((entries) => {
+        if (!cancelled) {
+          setHostTimeline(entries);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHostTimeline(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostClient, surface, plansView, providerStaleBanner, events, blocks, tasks]);
 
   const openQuietRestModal = useCallback((): void => {
     if (document.activeElement instanceof HTMLElement) {
@@ -544,6 +689,8 @@ export function App(): React.JSX.Element {
 
   function handleDisconnectHost(): void {
     setHostClient(null);
+    setHostTimeline(null);
+    setLastVerifiedBackup(null);
     setHostTokenDraft('');
     setHostPairError('');
     closeHostModal();
@@ -674,6 +821,55 @@ export function App(): React.JSX.Element {
     setStatusMessage('Saved resumption checkpoint breadcrumb [accepted_by_owner · PROD-009].');
   }
 
+  async function handleSaveMemoryFact(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    const check = validateCaptureTitle(memoryFactInput);
+    if (!check.ok) {
+      setMemoryError(check.reason);
+      return;
+    }
+    setMemoryError('');
+    const memId = crypto.randomUUID();
+    const statementToSave = memoryFactInput;
+
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'memory.save',
+          { kind: 'memory', id: memId },
+          { kind: 'absent' },
+          {
+            statement: statementToSave,
+            source: 'explicit_user_entry',
+            purpose: 'user_chosen_accommodation',
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setMemoryFactInput('');
+          setStatusMessage('Saved explicit accommodation memory to encrypted Go store [PRV-002 · 0 inferred diagnoses].');
+          return;
+        }
+        setMemoryError(rep.error?.message ?? 'Host rejected memory fact.');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+
+    setMemories((prev) => [
+      ...prev,
+      {
+        id: memId,
+        revision: 0,
+        statement: statementToSave,
+        source: 'Explicit preference set by you',
+      },
+    ]);
+    setMemoryFactInput('');
+    setStatusMessage('Saved explicit accommodation memory locally [PRV-002 · 0 inferred diagnoses].');
+  }
+
   async function handleTaskStart(id: string): Promise<void> {
     const targetTask = tasks.find((t) => t.id === id);
     if (hostClient && targetTask) {
@@ -699,10 +895,61 @@ export function App(): React.JSX.Element {
     setStatusMessage('Task marked Active [accepted_by_owner · zero automatic timer or monitoring started].');
   }
 
-  async function handleTaskToggleDone(id: string): Promise<void> {
+  async function handleTaskPause(id: string): Promise<void> {
     const targetTask = tasks.find((t) => t.id === id);
     if (hostClient && targetTask) {
-      const op = targetTask.state === 'done' ? 'task.restore' : 'task.complete';
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'task.pause',
+          { kind: 'task', id },
+          { kind: 'revision', revision: targetTask.revision },
+          {},
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Paused task cleanly on Go host [0 streak penalty · Start anytime to resume].');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, state: 'paused', revision: t.revision + 1 } : t)),
+    );
+    setStatusMessage('Paused task cleanly [0 streak penalty · Start anytime to resume].');
+  }
+
+  async function handleTaskDrop(id: string): Promise<void> {
+    const targetTask = tasks.find((t) => t.id === id);
+    if (hostClient && targetTask) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'task.drop',
+          { kind: 'task', id },
+          { kind: 'revision', revision: targetTask.revision },
+          {},
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Dropped task without shame or debt on Go host [Restore anytime].');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, state: 'dropped', revision: t.revision + 1 } : t)),
+    );
+    setStatusMessage('Dropped task without shame or debt [Restore anytime].');
+  }
+
+  async function handleTaskToggleDone(id: string): Promise<void> {
+    const targetTask = tasks.find((t) => t.id === id);
+    const isTerminal = targetTask?.state === 'done' || targetTask?.state === 'dropped';
+    if (hostClient && targetTask) {
+      const op = isTerminal ? 'task.restore' : 'task.complete';
       try {
         const rep = await hostClient.dispatchCommand(
           op,
@@ -722,7 +969,7 @@ export function App(): React.JSX.Element {
     setTasks((prev) =>
       prev.map((t) => {
         if (t.id !== id) return t;
-        const nextState = t.state === 'done' ? 'ready' : 'done';
+        const nextState = t.state === 'done' || t.state === 'dropped' ? 'ready' : 'done';
         return { ...t, state: nextState, revision: t.revision + 1 };
       }),
     );
@@ -765,7 +1012,7 @@ export function App(): React.JSX.Element {
   async function handleGoalToggle(goalId: string): Promise<void> {
     const targetGoal = goals.find((g) => g.id === goalId);
     if (!targetGoal) return;
-    const nextState = targetGoal.state === 'retired' ? 'active' : 'retired';
+    const nextState = targetGoal.state === 'retired' || targetGoal.state === 'paused' ? 'active' : 'retired';
     if (hostClient) {
       try {
         const rep = await hostClient.dispatchCommand(
@@ -789,6 +1036,97 @@ export function App(): React.JSX.Element {
       ),
     );
     setStatusMessage(`Goal transitioned to "${nextState}" (zero streak penalty).`);
+  }
+
+  async function handleShiftBlock(blockId: string, deltaMinutes: number): Promise<void> {
+    const targetBlk = blocks.find((b) => b.id === blockId);
+    if (!targetBlk) return;
+    const newStart = shiftRfc3339PreservingOffset(targetBlk.start_at, deltaMinutes);
+    const newEnd = shiftRfc3339PreservingOffset(targetBlk.end_at, deltaMinutes);
+    if (!newStart || !newEnd) return;
+
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'block.move',
+          { kind: 'block', id: blockId },
+          { kind: 'revision', revision: targetBlk.revision },
+          { start_at: newStart, end_at: newEnd, zone: targetBlk.zone },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage(
+            `Shifted "${targetBlk.title}" ${deltaMinutes > 0 ? `+${deltaMinutes}` : deltaMinutes}m on Go host without pointer dragging (UX-002).`,
+          );
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setBlocks((prev) =>
+      prev.map((b) =>
+        b.id === blockId
+          ? { ...b, start_at: newStart, end_at: newEnd, revision: b.revision + 1 }
+          : b,
+      ),
+    );
+    setStatusMessage(
+      `Shifted "${targetBlk.title}" ${deltaMinutes > 0 ? `+${deltaMinutes}` : deltaMinutes}m without pointer dragging (UX-002).`,
+    );
+  }
+
+  async function handleAddProtectedRecoveryBlock(): Promise<void> {
+    const lastBlock = blocks[blocks.length - 1];
+    const startAt =
+      (lastBlock && shiftRfc3339PreservingOffset(lastBlock.end_at, 15)) ??
+      '2026-12-25T17:00:00+09:00';
+    const endAt =
+      shiftRfc3339PreservingOffset(startAt, 30) ?? '2026-12-25T17:30:00+09:00';
+    const newId = crypto.randomUUID();
+    const title = 'Protected sensory decompression buffer';
+
+    if (hostClient) {
+      try {
+        const rep = await hostClient.dispatchCommand(
+          'block.create',
+          { kind: 'block', id: newId },
+          { kind: 'absent' },
+          {
+            title,
+            role: 'recovery',
+            start_at: startAt,
+            end_at: endAt,
+            zone: 'Asia/Seoul',
+            flexible: false,
+            protected: true,
+          },
+        );
+        if (rep.outcome === 'committed') {
+          await hydrateFromHost(hostClient);
+          setStatusMessage('Added 30m protected recovery buffer on Go host (preserved across replans · PROD-008).');
+          return;
+        }
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setBlocks((prev) => [
+      ...prev,
+      {
+        id: newId,
+        revision: 0,
+        title,
+        role: 'recovery',
+        start_at: startAt,
+        end_at: endAt,
+        zone: 'Asia/Seoul',
+        flexible: false,
+        pinned: false,
+        protected: true,
+      },
+    ]);
+    setStatusMessage('Added 30m protected recovery buffer (preserved across replans · PROD-008).');
   }
 
   async function handleRemoveWorkBlock(blockId: string): Promise<void> {
@@ -1172,10 +1510,16 @@ export function App(): React.JSX.Element {
   async function handleRunWASIPacingPlugin(): Promise<void> {
     if (hostClient) {
       try {
-        const out = await hostClient.invokeWASIPacing();
+        const [pluginsMeta, out] = await Promise.all([
+          hostClient.fetchPlugins(),
+          hostClient.invokeWASIPacing(),
+        ]);
+        const pkgLabel = pluginsMeta.installed[0]
+          ? `${pluginsMeta.installed[0].package_id}@${pluginsMeta.installed[0].version} (wasi-preview1 · live wazero)`
+          : 'agenda.plugin.gentle-pacing@1.0.0 (wasi-preview1 · live wazero)';
         const pl = out.placements[0];
         setWasiProposal({
-          packageId: 'agenda.plugin.gentle-pacing@1.0.0 (wasi-preview1 · live wazero)',
+          packageId: pkgLabel,
           summary: out.summary,
           placement: pl ? `${pl.start_at}–${pl.end_at} · ${pl.reason}` : 'No placement suggested',
         });
@@ -1411,6 +1755,7 @@ export function App(): React.JSX.Element {
       try {
         const bkp = await hostClient.exportManagedBackup();
         const rcpt = await hostClient.verifyManagedBackup(bkp);
+        setLastVerifiedBackup(bkp);
         setBackupReceipt(
           `Watermarked Backup ${rcpt.backup_id} (read-only rehearsal) · Epoch ${rcpt.owner_epoch} · Watermark Gen ${rcpt.erasure_watermark} · Restorable ${rcpt.restored_aggregates} aggregates · Fenced skipped: ${rcpt.skipped_fenced_targets} · Outbox would quarantine: ${rcpt.quarantined_outbox_count} (PRV-017)`,
         );
@@ -1428,6 +1773,65 @@ export function App(): React.JSX.Element {
       } local records · Outbox quarantined: 0 (PRV-017)`,
     );
     setStatusMessage('Verified watermarked backup boundary locally (fences preserved, external writes quarantined · PRV-017).');
+  }
+
+  async function handleRestoreVerifiedBackup(): Promise<void> {
+    if (!hostClient || !lastVerifiedBackup) return;
+    try {
+      const rcpt = await hostClient.restoreManagedBackup(lastVerifiedBackup);
+      await hydrateFromHost(hostClient);
+      setBackupReceipt(
+        `Restored Watermarked Backup ${rcpt.backup_id} (live committed) · Epoch ${rcpt.owner_epoch} · Watermark Gen ${rcpt.erasure_watermark} · Restored ${rcpt.restored_aggregates} aggregates · Fenced skipped: ${rcpt.skipped_fenced_targets} · Outbox quarantined: ${rcpt.quarantined_outbox_count} (PRV-017)`,
+      );
+      setStatusMessage(
+        `Restored watermarked backup ${rcpt.backup_id} on Go host (pending outbox quarantined: ${rcpt.quarantined_outbox_count} · erasure fences preserved · PRV-017).`,
+      );
+    } catch (err) {
+      setStatusMessage(
+        `Live backup restore refused (${err instanceof Error ? err.message : 'quarantined'}) — active store unchanged.`,
+      );
+    }
+  }
+
+  async function handleExportPortableArchive(): Promise<void> {
+    if (hostClient) {
+      try {
+        const arch = await hostClient.exportPortableArchive(false);
+        setDepartureArchiveSummary(
+          `Departure Archive ${arch.archive_format_version} · Epoch ${arch.origin_owner_epoch} · Tasks: ${arch.snapshot.tasks.length} · Events: ${arch.snapshot.events.length} · Blocks: ${arch.snapshot.blocks.length} · Briefs: ${arch.snapshot.artifacts.length} · Memories: ${arch.snapshot.memories.length} · Live secrets included: ${String(arch.live_secrets_included)} · Quarantined effects: ${arch.quarantined_effects} (PROD-006, PRV-019)`,
+        );
+        setStatusMessage('Exported complete non-lock-in departure archive from Go host (0 live tokens included · PRV-019).');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setDepartureArchiveSummary(
+      `Departure Archive agenda-archive-v1 · Epoch ${ownerEpoch} · Tasks: ${tasks.length} · Events: ${events.length} · Blocks: ${blocks.length} · Briefs: ${artifacts.length} · Memories: ${memories.length} · Live secrets included: false · Quarantined effects: 0 (PROD-006, PRV-019)`,
+    );
+    setStatusMessage('Prepared complete non-lock-in departure archive locally (0 live tokens included · PRV-019).');
+  }
+
+  async function handleInspectLocalDiagnostics(): Promise<void> {
+    if (hostClient) {
+      try {
+        const [caps, diags] = await Promise.all([
+          hostClient.fetchCapabilities(),
+          hostClient.fetchDiagnostics(),
+        ]);
+        setDiagnosticsSummary(
+          `Schema v${caps.schema_version} (${caps.operations.length} closed operations) · 7-day metadata events: ${diags.store_diagnostics.length} store / ${diags.plugin_diagnostics.length} WASI plugin · Off-device telemetry enabled: ${String(diags.off_device_enabled)} · User task/chat text logged: 0 bytes (PRV-009, PRV-013)`,
+        );
+        setStatusMessage('Inspected 7-day auto-purged metadata-only local diagnostics on Go host (PRV-009).');
+        return;
+      } catch {
+        // Offline local fallback
+      }
+    }
+    setDiagnosticsSummary(
+      'Offline Standalone Core · Schema v1 · Off-device telemetry enabled: false · User task/chat text logged: 0 bytes (PRV-009, PRV-013)',
+    );
+    setStatusMessage('Inspected offline privacy & diagnostics posture (0 off-device telemetry · PRV-009).');
   }
 
   async function handlePreviewICS(): Promise<void> {
@@ -1577,6 +1981,10 @@ export function App(): React.JSX.Element {
   }
 
   const latestCheckpoint = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+  const activeDayTimeline =
+    hostClient && hostTimeline
+      ? hostTimeline
+      : buildLocalTimeline(events, blocks, tasks, providerStaleBanner);
 
   return (
     <div data-theme={themeMode} className="ag-root">
@@ -1828,44 +2236,65 @@ export function App(): React.JSX.Element {
                 </div>
 
                 <ul className="ag-list">
-                  {filteredTasks.map((tk) => (
-                    <li key={tk.id} className="ag-list-item">
-                      <div>
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                          <span className="ag-badge">{tk.state.toUpperCase()}</span>
-                          <strong>{tk.title}</strong>
-                          {tk.deadline?.date && (
-                            <span className="ag-badge ag-badge-caution">
-                              Deadline: {tk.deadline.date}
-                            </span>
+                  {filteredTasks.map((tk) => {
+                    const isTerminal = tk.state === 'done' || tk.state === 'dropped';
+                    return (
+                      <li key={tk.id} className="ag-list-item">
+                        <div>
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span className="ag-badge">{tk.state.toUpperCase()}</span>
+                            <strong>{tk.title}</strong>
+                            {tk.deadline?.date && (
+                              <span className="ag-badge ag-badge-caution">
+                                Deadline: {tk.deadline.date}
+                              </span>
+                            )}
+                          </div>
+                          {tk.next_action && (
+                            <div className="ag-muted" style={{ marginTop: 6 }}>
+                              Next concrete step: {tk.next_action}
+                            </div>
                           )}
                         </div>
-                        {tk.next_action && (
-                          <div className="ag-muted" style={{ marginTop: 6 }}>
-                            Next concrete step: {tk.next_action}
-                          </div>
-                        )}
-                      </div>
-                      <div className="ag-controls-row">
-                        {tk.state !== 'active' && tk.state !== 'done' && (
+                        <div className="ag-controls-row">
+                          {tk.state !== 'active' && !isTerminal && (
+                            <button
+                              type="button"
+                              className="ag-btn"
+                              onClick={() => void handleTaskStart(tk.id)}
+                            >
+                              Start
+                            </button>
+                          )}
+                          {tk.state === 'active' && (
+                            <button
+                              type="button"
+                              className="ag-btn"
+                              onClick={() => void handleTaskPause(tk.id)}
+                            >
+                              Pause
+                            </button>
+                          )}
+                          {!isTerminal && (
+                            <button
+                              type="button"
+                              className="ag-btn"
+                              onClick={() => void handleTaskDrop(tk.id)}
+                            >
+                              Drop (0 Penalty)
+                            </button>
+                          )}
                           <button
                             type="button"
-                            className="ag-btn"
-                            onClick={() => void handleTaskStart(tk.id)}
+                            className="ag-btn ag-btn-primary"
+                            onClick={() => void handleTaskToggleDone(tk.id)}
                           >
-                            Start
+                            {isTerminal ? 'Restore' : 'Complete'}
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="ag-btn ag-btn-primary"
-                          onClick={() => void handleTaskToggleDone(tk.id)}
-                        >
-                          {tk.state === 'done' ? 'Restore' : 'Complete'}
-                        </button>
-                      </div>
-                    </li>
-                  ))}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
 
                 {/* Resumption Checkpoint Breadcrumb (PROD-009, UX-004) */}
@@ -2182,11 +2611,19 @@ export function App(): React.JSX.Element {
                       key={vMode}
                       type="button"
                       className={`ag-btn ${plansView === vMode ? 'ag-btn-primary' : ''}`}
+                      aria-pressed={plansView === vMode}
                       onClick={() => setPlansView(vMode)}
                     >
                       {vMode.toUpperCase()}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="ag-btn"
+                    onClick={() => void handleAddProtectedRecoveryBlock()}
+                  >
+                    + 30m Protected Recovery
+                  </button>
                   <button
                     type="button"
                     className="ag-btn ag-btn-warm"
@@ -2253,64 +2690,207 @@ export function App(): React.JSX.Element {
                 </div>
               )}
 
-              <div className="ag-table-scroll">
-                <table className="ag-table" aria-label={`Schedule ${plansView} view`}>
-                  <thead>
-                    <tr>
-                      <th>Kind</th>
-                      <th>Time (Asia/Seoul)</th>
-                      <th>Title</th>
-                      <th>Authority / Scope</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {events.map((ev) => (
-                      <tr key={ev.id}>
-                        <td>Appointment</td>
-                        <td>
-                          {ev.start_at.slice(11, 16)}–{ev.end_at.slice(11, 16)}
-                        </td>
-                        <td>{ev.title}</td>
-                        <td>
-                          <label>
-                            Scope:{' '}
-                            <select
-                              aria-label={`Recurrence scope for ${ev.title}`}
-                              className="ag-input"
-                              style={{ minWidth: 180 }}
-                              value={ev.recurrence_scope ?? 'instance'}
-                              onChange={(e) => {
-                                const nextScope = e.target.value as 'single' | 'instance' | 'following' | 'series';
-                                setEvents((prev) =>
-                                  prev.map((item) =>
-                                    item.id === ev.id ? { ...item, recurrence_scope: nextScope } : item,
-                                  ),
-                                );
-                                setStatusMessage(`Explicit recurrence edit scope set to "${nextScope}" before commitment (CAL-005).`);
-                              }}
+              {plansView === 'list' && (
+                <div className="ag-table-scroll">
+                  <table className="ag-table" aria-label="Schedule list view">
+                    <thead>
+                      <tr>
+                        <th>Kind</th>
+                        <th>Time (Asia/Seoul)</th>
+                        <th>Title</th>
+                        <th>Authority / Drag-Free Controls</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {events.map((ev) => (
+                        <tr key={ev.id}>
+                          <td>Appointment</td>
+                          <td>
+                            {ev.start_at.slice(11, 16)}–{ev.end_at.slice(11, 16)}
+                          </td>
+                          <td>{ev.title}</td>
+                          <td>
+                            <label>
+                              Scope:{' '}
+                              <select
+                                aria-label={`Recurrence scope for ${ev.title}`}
+                                className="ag-input"
+                                style={{ minWidth: 180 }}
+                                value={ev.recurrence_scope ?? 'instance'}
+                                onChange={(e) => {
+                                  const nextScope = e.target.value as 'single' | 'instance' | 'following' | 'series';
+                                  setEvents((prev) =>
+                                    prev.map((item) =>
+                                      item.id === ev.id ? { ...item, recurrence_scope: nextScope } : item,
+                                    ),
+                                  );
+                                  setStatusMessage(`Explicit recurrence edit scope set to "${nextScope}" before commitment (CAL-005).`);
+                                }}
+                              >
+                                <option value="single">Single event</option>
+                                <option value="instance">This instance only</option>
+                                <option value="following">This and following</option>
+                                <option value="series">Entire series</option>
+                              </select>
+                            </label>
+                          </td>
+                        </tr>
+                      ))}
+                      {blocks.map((b) => (
+                        <tr key={b.id}>
+                          <td>Time Block ({b.role})</td>
+                          <td>
+                            {b.start_at.slice(11, 16)}–{b.end_at.slice(11, 16)}
+                          </td>
+                          <td>{b.title}</td>
+                          <td>
+                            <div className="ag-controls-row">
+                              <span className="ag-badge">
+                                {b.protected ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}
+                              </span>
+                              <button
+                                type="button"
+                                className="ag-btn"
+                                aria-label={`Shift ${b.title} earlier 15 minutes`}
+                                onClick={() => void handleShiftBlock(b.id, -15)}
+                              >
+                                -15m
+                              </button>
+                              <button
+                                type="button"
+                                className="ag-btn"
+                                aria-label={`Shift ${b.title} later 15 minutes`}
+                                onClick={() => void handleShiftBlock(b.id, 15)}
+                              >
+                                +15m
+                              </button>
+                              {b.role === 'work' && (
+                                <button
+                                  type="button"
+                                  className="ag-btn"
+                                  onClick={() => void handleRemoveWorkBlock(b.id)}
+                                >
+                                  Unschedule
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {plansView === 'day' && (
+                <div style={{ marginTop: 16 }} aria-label="Schedule day timeline">
+                  <span className="ag-overline">
+                    Day Chronological Lane · 2026-12-25 (Asia/Seoul) · Derived Human Timeline
+                  </span>
+                  <ul className="ag-list">
+                    {activeDayTimeline.map((entry) => (
+                      <li key={entry.id} className="ag-list-item">
+                        <div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <span
+                              className={`ag-badge ${
+                                entry.protected
+                                  ? 'ag-badge-protected'
+                                  : entry.kind === 'stale_coverage' || entry.kind === 'task_deadline'
+                                    ? 'ag-badge-caution'
+                                    : ''
+                              }`}
                             >
-                              <option value="single">Single event</option>
-                              <option value="instance">This instance only</option>
-                              <option value="following">This and following</option>
-                              <option value="series">Entire series</option>
-                            </select>
-                          </label>
-                        </td>
-                      </tr>
+                              {entry.kind.toUpperCase()}
+                              {entry.block_role ? ` · ${entry.block_role}` : ''}
+                            </span>
+                            <span className="ag-badge">
+                              {entry.source_authority} · {entry.sync_state}
+                            </span>
+                          </div>
+                          <div style={{ marginTop: 6, fontWeight: 600 }}>
+                            {entry.all_day
+                              ? `All-Day (${entry.start_at.slice(0, 10)})`
+                              : `${entry.start_at.slice(11, 16)}${entry.end_at ? `–${entry.end_at.slice(11, 16)}` : ''}`}{' '}
+                            · {entry.title}
+                          </div>
+                        </div>
+                      </li>
                     ))}
-                    {blocks.map((b) => (
-                      <tr key={b.id}>
-                        <td>Time Block ({b.role})</td>
-                        <td>
-                          {b.start_at.slice(11, 16)}–{b.end_at.slice(11, 16)}
-                        </td>
-                        <td>{b.title}</td>
-                        <td>{b.protected ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    <li className="ag-list-item">
+                      <span className="ag-muted">
+                        Open unallocated hours remain calm empty ground — never auto-filled or scored as debt.
+                      </span>
+                    </li>
+                  </ul>
+                </div>
+              )}
+
+              {plansView === 'week' && (
+                <div style={{ marginTop: 16 }} aria-label="Schedule week horizon">
+                  <span className="ag-overline">
+                    Week 52 Horizon · Dec 21 – Dec 27, 2026 (Asia/Seoul) · Deadlines Distinct from Work Blocks
+                  </span>
+                  <ul className="ag-list">
+                    {WEEK_HORIZON_DAYS.map((day) => {
+                      const dayEvents = events.filter((ev) => ev.start_at.startsWith(day.date));
+                      const dayBlocks = blocks.filter((b) => b.start_at.startsWith(day.date));
+                      const dayDeadlines = tasks.filter(
+                        (t) =>
+                          !t.archived &&
+                          t.state !== 'done' &&
+                          t.state !== 'dropped' &&
+                          t.deadline?.date === day.date,
+                      );
+                      return (
+                        <li key={day.date} className="ag-list-item">
+                          <div>
+                            <strong>{day.label}</strong>
+                            <div className="ag-muted" style={{ marginTop: 4 }}>
+                              {dayEvents.length === 0 && dayBlocks.length === 0 && dayDeadlines.length === 0
+                                ? 'Calm open day — 0 fixed appointments or reservations'
+                                : `${dayEvents.length} commitment(s) · ${dayBlocks.length} owned block(s) · ${dayDeadlines.length} distinct task deadline(s)`}
+                            </div>
+                          </div>
+                          {(dayEvents.length > 0 || dayBlocks.length > 0) && (
+                            <button
+                              type="button"
+                              className="ag-btn"
+                              onClick={() => setPlansView('day')}
+                            >
+                              Inspect Day Lane
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {plansView === 'month' && (
+                <div style={{ marginTop: 16 }} aria-label="Schedule month overview">
+                  <span className="ag-overline">
+                    December 2026 · Calm Monthly Overview (Switch to List for Drag-Free Editing)
+                  </span>
+                  <div className="ag-callout" style={{ marginTop: 10 }}>
+                    <p style={{ margin: 0, fontWeight: 600 }}>
+                      Active commitments across December 2026: {events.length} appointment(s), {blocks.length} owned block(s) ({blocks.filter((b) => b.protected || b.role === 'recovery').length} protected recovery), and{' '}
+                      {tasks.filter((t) => !t.archived && t.deadline?.date).length} distinct deadline(s).
+                    </p>
+                    <p className="ag-muted" style={{ margin: '8px 0 12px' }}>
+                      Goal review dates ({goals.map((g) => g.review_date ?? 'unscheduled').join(', ')}) stay separate from hard deadlines so reflection never looks overdue.
+                    </p>
+                    <button
+                      type="button"
+                      className="ag-btn ag-btn-primary"
+                      onClick={() => setPlansView('list')}
+                    >
+                      Open in Drag-Free List
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <h3 style={{ marginTop: 28 }}>Goals &amp; Definition of Enough</h3>
               <ul className="ag-list">
@@ -2327,7 +2907,9 @@ export function App(): React.JSX.Element {
                       className="ag-btn"
                       onClick={() => void handleGoalToggle(g.id)}
                     >
-                      {g.state === 'retired' ? 'Reactivate Goal' : 'Retire Goal (No Penalty)'}
+                      {g.state === 'retired' || g.state === 'paused'
+                        ? 'Reactivate Goal'
+                        : 'Retire Goal (No Penalty)'}
                     </button>
                   </li>
                 ))}
@@ -2397,6 +2979,9 @@ export function App(): React.JSX.Element {
                   <button type="button" className="ag-btn" onClick={() => void handlePreviewBusyExport()}>
                     Preview Sanitized Busy Export
                   </button>
+                  <button type="button" className="ag-btn" onClick={() => void handleExportPortableArchive()}>
+                    Export Complete Departure Archive
+                  </button>
                 </div>
 
                 {icsPreview && (
@@ -2420,6 +3005,12 @@ export function App(): React.JSX.Element {
                     {exportPreviewText}
                   </pre>
                 )}
+
+                {departureArchiveSummary && (
+                  <div className="ag-callout" style={{ marginTop: 12 }} role="status">
+                    {departureArchiveSummary}
+                  </div>
+                )}
               </section>
 
               <section className="ag-card" aria-labelledby="lib-memory-heading">
@@ -2430,6 +3021,28 @@ export function App(): React.JSX.Element {
                 <p className="ag-editorial-sub">
                   Only explicitly supplied or accepted facts live here—<em>never inferred diagnoses or motivation scores</em> (PRV-002).
                 </p>
+
+                <form onSubmit={(e) => void handleSaveMemoryFact(e)} className="ag-capture-form" style={{ marginTop: 14 }}>
+                  <label htmlFor="memory-fact-input" className="ag-overline">
+                    Remember Accommodation Fact
+                  </label>
+                  <input
+                    id="memory-fact-input"
+                    className="ag-input"
+                    type="text"
+                    value={memoryFactInput}
+                    onChange={(e) => setMemoryFactInput(e.target.value)}
+                    placeholder="Add an explicit preference (e.g., Prefer written agendas before calls)…"
+                  />
+                  <button type="submit" className="ag-btn">
+                    Save Fact
+                  </button>
+                </form>
+                {memoryError && (
+                  <p role="alert" style={{ color: 'var(--ag-danger)', marginTop: 8, marginBottom: 0 }}>
+                    {memoryError}
+                  </p>
+                )}
 
                 <ul className="ag-list">
                   {memories.map((m) => (
@@ -2490,6 +3103,22 @@ export function App(): React.JSX.Element {
                   >
                     Verify Watermarked Backup
                   </button>
+                  {hostClient && lastVerifiedBackup && (
+                    <button
+                      type="button"
+                      className="ag-btn"
+                      onClick={() => void handleRestoreVerifiedBackup()}
+                    >
+                      Restore Verified Backup (Quarantines Outbox)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ag-btn"
+                    onClick={() => void handleInspectLocalDiagnostics()}
+                  >
+                    Inspect Local Diagnostics
+                  </button>
                   <button
                     type="button"
                     className="ag-btn ag-btn-stop"
@@ -2508,6 +3137,12 @@ export function App(): React.JSX.Element {
                 {backupReceipt && (
                   <div className="ag-callout" style={{ marginTop: 12 }} role="status">
                     {backupReceipt}
+                  </div>
+                )}
+
+                {diagnosticsSummary && (
+                  <div className="ag-callout" style={{ marginTop: 12 }} role="status">
+                    {diagnosticsSummary}
                   </div>
                 )}
 

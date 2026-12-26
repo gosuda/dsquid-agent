@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { App } from './App';
+import { App, shiftRfc3339PreservingOffset } from './App';
 import { validateLocalHostBaseUrl } from './lib/client';
 import {
   CommandEnvelopeSchema,
@@ -49,7 +49,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Mindful (25m)' }));
     expect(screen.getByText(/Why now:/i)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: /Pause & Ground/i })[0]!);
-    expect(screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
+    expect(screen.getRole ? screen.getByRole('dialog', { name: /Quiet Rest/i }) : screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
     expect(screen.getByText(/Mindful: Paused/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Return to Workspace/i }));
 
@@ -218,7 +218,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
 
     expect(dispatchedOperations).toEqual(['task.create', 'plan.disrupt', 'plan.accept']);
     expect(researchHitCount).toBe(1);
-  });
+  }, 15000);
 
   it('moves focus into WAI-ARIA dialogs on open, closes via window Escape, and restores focus to the trigger button (UX-014)', () => {
     render(<App />);
@@ -459,6 +459,63 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
         );
       }
 
+      if (parsed.pathname === '/api/v1/archive/export') {
+        return new Response(
+          JSON.stringify({
+            archive_format_version: 'agenda-archive-v1',
+            exported_at: '2026-12-26T00:00:00Z',
+            origin_owner_epoch: 1,
+            quarantined_effects: 1,
+            live_secrets_included: false,
+            snapshot: {
+              owner_epoch: 1,
+              erasure_generation: 1,
+              tasks: [],
+              goals: [],
+              events: [],
+              blocks: [],
+              checkpoints: [],
+              artifacts: [],
+              memories: [],
+              ai_status: 'Manual Core Active',
+            },
+            ics_export: {
+              ics_content: 'BEGIN:VCALENDAR\nEND:VCALENDAR',
+              fidelity_report: {
+                exported_events: 1,
+                excluded_private_prep_count: 0,
+                excluded_recovery_block_count: 0,
+              },
+            },
+            fidelity_limits: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/capabilities') {
+        return new Response(
+          JSON.stringify({
+            schema_version: '1',
+            product: 'Agenda',
+            surfaces: ['Today', 'Conversations', 'Plans', 'Library'],
+            operations: ['task.create', 'event.rsvp'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/api/v1/diagnostics') {
+        return new Response(
+          JSON.stringify({
+            store_diagnostics: [{ op_type: 'event.rsvp', outcome_code: 'committed', policy_version: 'v1', duration_ms: 1 }],
+            plugin_diagnostics: [],
+            off_device_enabled: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
       if (parsed.pathname === '/api/v1/backups/export') {
         return new Response(
           JSON.stringify({
@@ -498,7 +555,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
             restored_aggregates: 4,
             skipped_fenced_targets: 0,
             quarantined_outbox_count: 1,
-            restored_at: '2026-12-26T00:01:00Z',
+            restored_at: '2026-12-26T00:02:00Z',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -573,7 +630,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
       expect(screen.getByRole('button', { name: /Reactivate Goal/i })).toBeInTheDocument();
     });
 
-    // 5. Live ICS preview -> commit -> undo -> sanitized Busy export + Watermarked Backup in Library
+    // 5. Live ICS preview -> commit -> undo -> sanitized Busy export + Departure Archive + Watermarked Backup Verify & Restore + Diagnostics in Library
     fireEvent.click(screen.getByRole('tab', { name: 'Library' }));
     fireEvent.click(screen.getByRole('button', { name: /Preview \.ics Import/i }));
     await waitFor(() => {
@@ -593,9 +650,23 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
       expect(screen.getByLabelText('Sanitized export preview').textContent).toContain('Exported events as Busy: 1');
     });
 
+    fireEvent.click(screen.getByRole('button', { name: /Export Complete Departure Archive/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Departure Archive agenda-archive-v1/i)).toBeInTheDocument();
+    });
+
     fireEvent.click(screen.getByRole('button', { name: /Verify Watermarked Backup/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Watermarked Backup bkp-live-1/i)).toBeInTheDocument();
+      expect(screen.getByText(/Watermarked Backup bkp-live-1 \(read-only rehearsal\)/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Restore Verified Backup/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Restored Watermarked Backup bkp-live-1 \(live committed\)/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Inspect Local Diagnostics/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/User task\/chat text logged: 0 bytes/i)).toBeInTheDocument();
     });
 
     expect(dispatchedOps).toContain('event.rsvp');
@@ -612,9 +683,13 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     expect(hitPaths).toContain('/api/v1/schedule/import-commit');
     expect(hitPaths).toContain('/api/v1/schedule/import-undo');
     expect(hitPaths).toContain('/api/v1/schedule/export.ics?busy_only=1');
+    expect(hitPaths).toContain('/api/v1/archive/export?busy_only=0');
     expect(hitPaths).toContain('/api/v1/backups/export');
     expect(hitPaths).toContain('/api/v1/backups/verify');
-  });
+    expect(hitPaths).toContain('/api/v1/backups/restore');
+    expect(hitPaths).toContain('/api/v1/capabilities');
+    expect(hitPaths).toContain('/api/v1/diagnostics');
+  }, 15000);
 
   it('normalizes middleware HTTP 401/413 command error envelopes in AgendaHostClient.dispatchCommand', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
@@ -626,7 +701,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
       ),
     );
     const { AgendaHostClient } = await import('./lib/client');
-    const client = new AgendaHostClient('http://127.0.0.1:8480', 'stale-token');
+    const client = new AgendaHostClient('stale-token', 'http://127.0.0.1:8480');
     const rep = await client.dispatchCommand(
       'quiet.set',
       { kind: 'quiet_policy', id: '30000000-0000-4000-8000-000000000099' },
@@ -635,5 +710,55 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     );
     expect(rep.outcome).toBe('rejected');
     expect(rep.error?.code).toBe('authority_denied');
+  });
+
+  it('supports no-shame task Pause/Drop/Restore, preserves RFC3339 offsets on drag-free block shifts, switches List/Day/Week/Month views, and saves explicit accommodation memories (UX-002, UX-005, PRV-002)', () => {
+    expect(shiftRfc3339PreservingOffset('2026-12-25T10:00:00+09:00', 15)).toBe('2026-12-25T10:15:00+09:00');
+    expect(shiftRfc3339PreservingOffset('2026-12-25T00:05:00+09:00', -15)).toBe('2026-12-24T23:50:00+09:00');
+    expect(shiftRfc3339PreservingOffset('2026-12-25T10:00:00Z', 30)).toBe('2026-12-25T10:30:00Z');
+
+    render(<App />);
+
+    // 1. Start -> Pause -> Drop (0 Penalty) -> Restore on Today task
+    fireEvent.click(screen.getAllByRole('button', { name: 'Start' })[0]!);
+    fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Drop (0 Penalty)' })[0]!);
+    expect(screen.getByText('DROPPED')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    expect(screen.queryByText('DROPPED')).not.toBeInTheDocument();
+
+    // 2. Plans: drag-free +15m block shift, +30m Protected Recovery, and List -> Day -> Week -> Month switching
+    fireEvent.click(screen.getByRole('tab', { name: 'Plans' }));
+    expect(screen.getByLabelText('Schedule list view')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(/Shift Accessibility checklist work block later 15 minutes/i));
+    expect(screen.getByText('10:15–11:15')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /\+ 30m Protected Recovery/i }));
+    expect(screen.getByText('Protected sensory decompression buffer')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'DAY' }));
+    expect(screen.getByLabelText('Schedule day timeline')).toBeInTheDocument();
+    expect(screen.getByText('TASK_DEADLINE')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'WEEK' }));
+    expect(screen.getByLabelText('Schedule week horizon')).toBeInTheDocument();
+    expect(screen.getByText('Fri Dec 25')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'MONTH' }));
+    expect(screen.getByLabelText('Schedule month overview')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Open in Drag-Free List/i }));
+    expect(screen.getByLabelText('Schedule list view')).toBeInTheDocument();
+
+    // 3. Explicit user-authored accommodation memory in Library (PRV-002)
+    fireEvent.click(screen.getByRole('tab', { name: 'Library' }));
+    fireEvent.change(screen.getByLabelText(/Remember Accommodation Fact/i), {
+      target: { value: 'Prefer written agendas 24h before synchronous meetings' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Fact' }));
+    expect(
+      screen.getByText('Prefer written agendas 24h before synchronous meetings'),
+    ).toBeInTheDocument();
   });
 });

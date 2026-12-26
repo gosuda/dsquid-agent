@@ -8,6 +8,7 @@ import {
   type GoalRecord,
   type InvolvementMode,
   type ReplanProposalRecord,
+  type BlockRole,
 } from './wire';
 
 export interface HostCheckpointRecord {
@@ -70,6 +71,59 @@ export interface HostSnapshotWire {
   support_playback?: HostSupportPlaybackWire;
   quiet_policy?: HostQuietPolicyWire;
   ai_status: string;
+}
+
+export interface HostTimelineEntryWire {
+  id: string;
+  kind: 'appointment' | 'pending_provider_move' | 'time_block' | 'task_deadline' | 'stale_coverage';
+  title: string;
+  start_at: string;
+  end_at?: string;
+  zone?: string;
+  all_day: boolean;
+  block_role?: BlockRole;
+  protected: boolean;
+  source_authority: string;
+  sync_state: string;
+  editable_by_owner: boolean;
+  linked_id?: string;
+}
+
+export interface HostCapabilitiesWire {
+  schema_version: string;
+  product: string;
+  surfaces: string[];
+  operations: string[];
+}
+
+export interface HostPortableArchiveWire {
+  archive_format_version: string;
+  exported_at: string;
+  origin_owner_epoch: number;
+  quarantined_effects: number;
+  live_secrets_included: boolean;
+  snapshot: HostSnapshotWire;
+  ics_export: HostICSExportWire;
+  fidelity_limits: string[];
+}
+
+export interface HostPluginsListWire {
+  installed: Array<{
+    package_id: string;
+    version: string;
+  }>;
+  containment_note: string;
+}
+
+export interface HostDiagnosticsWire {
+  store_diagnostics: Array<{
+    op_type: string;
+    outcome_code: string;
+    policy_version: string;
+    duration_ms: number;
+  }>;
+  plugin_diagnostics: unknown[];
+  off_device_enabled: boolean;
 }
 
 export interface HostCommandReply {
@@ -218,6 +272,17 @@ export class AgendaHostClient {
     };
   }
 
+  async fetchCapabilities(): Promise<HostCapabilitiesWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/capabilities`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Host capabilities returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostCapabilitiesWire;
+  }
+
   async fetchSnapshot(): Promise<HostSnapshotWire> {
     const res = await fetch(`${this.baseUrl}/api/v1/snapshot`, {
       method: 'GET',
@@ -227,6 +292,19 @@ export class AgendaHostClient {
       throw new Error(`Host snapshot returned HTTP ${res.status}`);
     }
     return (await res.json()) as HostSnapshotWire;
+  }
+
+  async fetchTimeline(staleSource?: string): Promise<HostTimelineEntryWire[]> {
+    const query = staleSource ? `?stale_source=${encodeURIComponent(staleSource)}` : '';
+    const res = await fetch(`${this.baseUrl}/api/v1/schedule/timeline${query}`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Host schedule timeline returned HTTP ${res.status}`);
+    }
+    const body = (await res.json()) as { entries?: HostTimelineEntryWire[] };
+    return body.entries ?? [];
   }
 
   async dispatchCommand(
@@ -280,6 +358,17 @@ export class AgendaHostClient {
       throw new Error(`Assist broker returned HTTP ${res.status}`);
     }
     return (await res.json()) as HostAssistReply;
+  }
+
+  async fetchPlugins(): Promise<HostPluginsListWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/plugins`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Plugins list returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostPluginsListWire;
   }
 
   async invokeWASIPacing(): Promise<{
@@ -389,6 +478,18 @@ export class AgendaHostClient {
     return (await res.json()) as HostICSExportWire;
   }
 
+  async exportPortableArchive(busyOnly = false): Promise<HostPortableArchiveWire> {
+    const flag = busyOnly ? '1' : '0';
+    const res = await fetch(`${this.baseUrl}/api/v1/archive/export?busy_only=${flag}`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Portable archive export returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostPortableArchiveWire;
+  }
+
   async exportManagedBackup(): Promise<HostManagedBackupWire> {
     const res = await fetch(`${this.baseUrl}/api/v1/backups/export`, {
       method: 'POST',
@@ -471,5 +572,16 @@ export class AgendaHostClient {
       throw new Error(`Bundle issuance returned HTTP ${res.status}`);
     }
     return (await res.json()) as { bundle_id: string; valid_until: string };
+  }
+
+  async fetchDiagnostics(): Promise<HostDiagnosticsWire> {
+    const res = await fetch(`${this.baseUrl}/api/v1/diagnostics`, {
+      method: 'GET',
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Diagnostics endpoint returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as HostDiagnosticsWire;
   }
 }
