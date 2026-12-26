@@ -40,6 +40,9 @@ func TestGioHeadlessFrameLayoutSearchStartCheckpointResearchWASIAndBoundaries(t 
 	if ui.snap.Tasks[1].State != domain.TaskDropped {
 		t.Fatalf("expected dropped task state on Tasks[1], got %s", ui.snap.Tasks[1].State)
 	}
+	if guiCountDeadlines([]domain.Task{{State: domain.TaskDropped, Deadline: &domain.DeadlineValue{Kind: "date", Date: "2026-12-25"}}}) != 0 {
+		t.Fatal("expected dropped/completed tasks excluded from guiCountDeadlines")
+	}
 
 	// PROD-004 / PRV-007 & PROD-009: Unlocked in-memory task filter + filter-aware checkpoint
 	ui.searchEditor.SetText("iCalendar")

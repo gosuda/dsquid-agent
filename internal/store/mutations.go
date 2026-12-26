@@ -755,6 +755,8 @@ func (s *Store) applyDomainMutationTx(
 
 	case protocol.OpCheckpointSave:
 		nextRev := int64(0)
+		var existing domain.Checkpoint
+		isUpdate := false
 		if env.Precondition.Kind == "absent" {
 			if err := s.requireAbsentTx(tx, "checkpoint", env.Target.ID); err != nil {
 				return 0, nil, err
@@ -764,7 +766,6 @@ func (s *Store) applyDomainMutationTx(
 			if err != nil {
 				return 0, nil, err
 			}
-			var existing domain.Checkpoint
 			if err := s.loadAggregateAtRevisionTx(tx, "checkpoint", env.Target.ID, expRev, &existing); err != nil {
 				return 0, nil, err
 			}
@@ -772,23 +773,42 @@ func (s *Store) applyDomainMutationTx(
 			if err != nil {
 				return 0, nil, err
 			}
+			isUpdate = true
 		}
-		acceptedText := strField(payload, "accepted_text")
-		nextAct := strField(payload, "next_concrete_action")
+		acceptedText := existing.AcceptedText
+		if raw, has := payload["accepted_text"]; has {
+			acceptedText, _ = raw.(string)
+		}
+		proposedText := existing.ProposedText
+		if raw, has := payload["proposed_text"]; has {
+			proposedText, _ = raw.(string)
+		}
+		nextAct := existing.NextConcreteAct
+		if raw, has := payload["next_concrete_action"]; has {
+			nextAct, _ = raw.(string)
+		}
 		if strings.TrimSpace(acceptedText) == "" && strings.TrimSpace(nextAct) == "" {
 			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "next_concrete_action", "checkpoint requires accepted_text or next_concrete_action")
 		}
-		targetKind := defaultStr(strField(payload, "target_kind"), "task")
+		defaultKind := "task"
+		if isUpdate && existing.TargetKind != "" {
+			defaultKind = existing.TargetKind
+		}
+		targetKind := defaultStr(strField(payload, "target_kind"), defaultKind)
 		if targetKind != "task" && targetKind != "artifact" {
 			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "target_kind", "target_kind must be task or artifact")
+		}
+		targetID := existing.TargetID
+		if raw, has := payload["target_id"]; has {
+			targetID, _ = raw.(string)
 		}
 		cp := domain.Checkpoint{
 			ID:              env.Target.ID,
 			Revision:        nextRev,
 			TargetKind:      targetKind,
-			TargetID:        strField(payload, "target_id"),
+			TargetID:        targetID,
 			AcceptedText:    acceptedText,
-			ProposedText:    strField(payload, "proposed_text"),
+			ProposedText:    proposedText,
 			NextConcreteAct: nextAct,
 			UpdatedAt:       now,
 		}
@@ -799,8 +819,8 @@ func (s *Store) applyDomainMutationTx(
 
 	case protocol.OpArtifactSave:
 		nextRev := int64(0)
-		var prevSourceChanged bool
-		var prevOriginThreadID string
+		var existing domain.Artifact
+		isUpdate := false
 		if env.Precondition.Kind == "absent" {
 			if err := s.requireAbsentTx(tx, "artifact", env.Target.ID); err != nil {
 				return 0, nil, err
@@ -810,7 +830,6 @@ func (s *Store) applyDomainMutationTx(
 			if err != nil {
 				return 0, nil, err
 			}
-			var existing domain.Artifact
 			if err := s.loadAggregateAtRevisionTx(tx, "artifact", env.Target.ID, expRev, &existing); err != nil {
 				return 0, nil, err
 			}
@@ -818,35 +837,53 @@ func (s *Store) applyDomainMutationTx(
 			if err != nil {
 				return 0, nil, err
 			}
-			prevSourceChanged = existing.SourceChanged
-			prevOriginThreadID = existing.OriginThreadID
+			isUpdate = true
 		}
-		kind := defaultStr(strField(payload, "kind"), "brief")
+		defaultKind := "brief"
+		if isUpdate && existing.Kind != "" {
+			defaultKind = existing.Kind
+		}
+		kind := defaultStr(strField(payload, "kind"), defaultKind)
 		if kind != "brief" && kind != "draft" && kind != "note" {
 			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "kind", "artifact kind must be brief, draft, or note")
 		}
-		title := defaultStr(strField(payload, "title"), "Untitled note")
+		defaultTitle := "Untitled note"
+		if isUpdate && existing.Title != "" {
+			defaultTitle = existing.Title
+		}
+		title := defaultStr(strField(payload, "title"), defaultTitle)
 		if err := domain.ValidateTitle(title); err != nil {
 			return 0, nil, err
 		}
-		inv := domain.InvolvementMode(defaultStr(strField(payload, "involvement"), string(domain.InvolvementDraft)))
+		defaultInv := string(domain.InvolvementDraft)
+		if isUpdate && existing.Involvement != "" {
+			defaultInv = string(existing.Involvement)
+		}
+		inv := domain.InvolvementMode(defaultStr(strField(payload, "involvement"), defaultInv))
 		if !inv.IsValid() {
 			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "involvement", "invalid involvement mode")
 		}
+		body := existing.Body
+		if rawBody, has := payload["body"]; has {
+			body, _ = rawBody.(string)
+		}
 		originThread := strField(payload, "origin_thread_id")
 		if originThread == "" {
-			originThread = prevOriginThreadID
+			originThread = existing.OriginThreadID
 		}
 		art := domain.Artifact{
-			ID:             env.Target.ID,
-			Revision:       nextRev,
-			Kind:           kind,
-			Title:          title,
-			Body:           strField(payload, "body"),
-			Involvement:    inv,
-			SourceChanged:  prevSourceChanged,
-			OriginThreadID: originThread,
-			UpdatedAt:      now,
+			ID:                  env.Target.ID,
+			Revision:            nextRev,
+			Kind:                kind,
+			Title:               title,
+			Body:                body,
+			Citations:           existing.Citations,
+			UnresolvedQuestions: existing.UnresolvedQuestions,
+			Assumptions:         existing.Assumptions,
+			Involvement:         inv,
+			SourceChanged:       existing.SourceChanged,
+			OriginThreadID:      originThread,
+			UpdatedAt:           now,
 		}
 		if err := s.putAggregateTx(tx, "artifact", art.ID, art.Revision, false, art, now); err != nil {
 			return 0, nil, err

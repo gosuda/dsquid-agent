@@ -410,7 +410,7 @@ func firstLine(s string) string {
 func countDeadlines(tasks []domain.Task) int {
 	n := 0
 	for _, t := range tasks {
-		if t.Deadline != nil {
+		if !t.Archived && !t.State.IsTerminal() && t.Deadline != nil && t.Deadline.Date != "" {
 			n++
 		}
 	}

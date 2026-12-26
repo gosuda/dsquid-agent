@@ -540,6 +540,8 @@ func (ui *UI) addProtectedRecoveryBlock() {
 	ui.refresh()
 	if rep.Outcome == protocol.OutcomeCommitted {
 		ui.statusText = fmt.Sprintf("Added 30m protected recovery buffer (%s–%s · preserved across replans · PROD-008).", guiShortTime(startAt), guiShortTime(endAt))
+	} else if rep.Error != nil {
+		ui.statusText = fmt.Sprintf("Recovery block refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -550,6 +552,8 @@ func (ui *UI) unscheduleWorkBlock(blk domain.TimeBlock) {
 	ui.refresh()
 	if rep.Outcome == protocol.OutcomeCommitted {
 		ui.statusText = fmt.Sprintf("Unscheduled work block %q; underlying task and deadline remain safe (DOM-006).", blk.Title)
+	} else if rep.Error != nil {
+		ui.statusText = fmt.Sprintf("Unschedule refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -564,6 +568,8 @@ func (ui *UI) toggleGoalState(g domain.Goal) {
 	ui.refresh()
 	if rep.Outcome == protocol.OutcomeCommitted {
 		ui.statusText = fmt.Sprintf("Goal %q transitioned -> %s [0 failure badge or streak penalty].", g.Title, next)
+	} else if rep.Error != nil {
+		ui.statusText = fmt.Sprintf("Goal transition refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -1439,7 +1445,7 @@ func guiShortTime(iso string) string {
 func guiCountDeadlines(tasks []domain.Task) int {
 	n := 0
 	for _, t := range tasks {
-		if t.Deadline != nil {
+		if !t.Archived && !t.State.IsTerminal() && t.Deadline != nil && t.Deadline.Date != "" {
 			n++
 		}
 	}

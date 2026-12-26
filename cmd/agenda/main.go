@@ -122,6 +122,17 @@ func runHeadlessPortabilityExport(st *store.Store, archivePath, icsPath string, 
 	return true, nil
 }
 
+func shouldAutoSeedWorkspace(seedFlag, seedExplicit bool, exportArchive, exportICS string) bool {
+	if !seedFlag {
+		return false
+	}
+	hasHeadlessExport := strings.TrimSpace(exportArchive) != "" || strings.TrimSpace(exportICS) != ""
+	if hasHeadlessExport && !seedExplicit {
+		return false
+	}
+	return true
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8480", "Local listen address (non-loopback requires explicit AGENDA_OWNER_TOKEN)")
 	dsn := flag.String("db", "agenda.sqlite", "Encrypted SQLite store path (or :memory:)")
@@ -131,6 +142,13 @@ func main() {
 	exportICS := flag.String("export-ics", "", "Write 0600 RFC 5545 .ics calendar export to path and exit (CAL-018)")
 	busyOnly := flag.Bool("busy-only", true, "Sanitize exported .ics appointments as generic Busy blocks (UX-011)")
 	flag.Parse()
+
+	seedExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "seed-demo" {
+			seedExplicit = true
+		}
+	})
 
 	contentKey, epochKey, err := store.ResolveOrCreateLocalKeyring(*dsn, os.Getenv("AGENDA_CONTENT_KEY"), os.Getenv("AGENDA_EPOCH_KEY"))
 	if err != nil {
@@ -143,7 +161,7 @@ func main() {
 	}
 	defer st.Close()
 
-	if *seed {
+	if shouldAutoSeedWorkspace(*seed, seedExplicit, *exportArchive, *exportICS) {
 		if fresh, err := st.IsFreshEmptyWorkspace(); err == nil && fresh {
 			st.SeedSyntheticDemo()
 		}

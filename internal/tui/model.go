@@ -522,16 +522,13 @@ func (m *Model) shiftPrimaryFlexibleBlock(deltaMinutes int) {
 	var target *domain.TimeBlock
 	for i := range m.snap.Blocks {
 		b := &m.snap.Blocks[i]
-		if !b.Protected && b.Role != domain.BlockRoleRecovery && !b.Pinned {
+		if b.Flexible && !b.Protected && b.Role != domain.BlockRoleRecovery && !b.Pinned {
 			target = b
 			break
 		}
 	}
-	if target == nil && len(m.snap.Blocks) > 0 {
-		target = &m.snap.Blocks[0]
-	}
 	if target == nil {
-		m.statusBanner = "No owned time block available to shift."
+		m.statusBanner = "No flexible time block available to shift (pinned & protected buffers stay anchored)."
 		return
 	}
 	startT, err1 := time.Parse(time.RFC3339, target.StartAt)

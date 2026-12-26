@@ -76,6 +76,14 @@ func TestPersistEphemeralOwnerTokenFileOwnerOnlyPermissions(t *testing.T) {
 }
 
 func TestHeadlessPortabilityExportWritesOwnerOnlyArchiveAndSanitizedICS(t *testing.T) {
+	// Implicit -seed-demo default MUST NOT mutate an empty store during headless export unless explicitly passed
+	if shouldAutoSeedWorkspace(true, false, "archive.json", "") || shouldAutoSeedWorkspace(true, false, "", "out.ics") {
+		t.Fatal("expected headless export without explicit -seed-demo not to auto-seed empty workspace")
+	}
+	if !shouldAutoSeedWorkspace(true, true, "archive.json", "") || !shouldAutoSeedWorkspace(true, false, "", "") {
+		t.Fatal("expected server startup or explicit -seed-demo to allow auto-seeding")
+	}
+
 	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
 	if err != nil {
 		t.Fatalf("open store: %v", err)

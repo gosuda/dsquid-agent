@@ -630,4 +630,51 @@ func TestStorePreconditionAndIntervalHardeningOnCreateAndSaveMutations(t *testin
 	if rep := st.Dispatch(auth, []byte(artUpdate)); rep.Outcome != protocol.OutcomeCommitted || *rep.CommittedRevision != 1 {
 		t.Fatalf("expected revisioned artifact.save committed at rev 1, got %+v", rep)
 	}
+
+	// Cited G1 research brief updated via partial revisioned artifact.save MUST preserve Citations, UnresolvedQuestions, Assumptions, Kind, and Involvement!
+	citedBriefID := "70000000-0000-4000-8000-000000004020"
+	if err := st.CommitDerivedOutputIfGenerationCurrent(st.ErasureGeneration(), domain.Artifact{
+		ID:                  citedBriefID,
+		Kind:                "brief",
+		Title:               "Cited G1 Brief",
+		Body:                "Original body",
+		Involvement:         domain.InvolvementCritique,
+		Citations:           []domain.SourceRef{{ID: "src-1", Title: "W3C", URI: "https://www.w3.org/TR/WCAG22/", Status: "admitted"}},
+		UnresolvedQuestions: []string{"169.254.169.254 blocked"},
+		Assumptions:         []string{"Public HTTPS only"},
+		OriginThreadID:      "thread-g1",
+	}); err != nil {
+		t.Fatalf("CommitDerivedOutputIfGenerationCurrent: %v", err)
+	}
+	citedUpdate := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004021","idempotency_key":"20000000-0000-4000-8000-000000004021","operation":"artifact.save","target":{"kind":"artifact","id":"70000000-0000-4000-8000-000000004020"},"precondition":{"kind":"revision","revision":0},"payload":{"body":"Edited body keeping citations"}}`
+	if rep := st.Dispatch(auth, []byte(citedUpdate)); rep.Outcome != protocol.OutcomeCommitted || *rep.CommittedRevision != 1 {
+		t.Fatalf("expected partial revisioned artifact.save committed, got %+v", rep)
+	}
+
+	// Revisioned checkpoint.save omitting target_kind/target_id/accepted_text MUST preserve existing target & accepted_text!
+	cpCreate := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004030","idempotency_key":"20000000-0000-4000-8000-000000004030","operation":"checkpoint.save","target":{"kind":"checkpoint","id":"75000000-0000-4000-8000-000000004030"},"precondition":{"kind":"absent"},"payload":{"target_kind":"artifact","target_id":"70000000-0000-4000-8000-000000004020","accepted_text":"Reviewed section 1","proposed_text":"Draft intro","next_concrete_action":"Check section 2"}}`
+	if rep := st.Dispatch(auth, []byte(cpCreate)); rep.Outcome != protocol.OutcomeCommitted {
+		t.Fatalf("checkpoint.save create: %+v", rep)
+	}
+	cpUpdate := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000004031","idempotency_key":"20000000-0000-4000-8000-000000004031","operation":"checkpoint.save","target":{"kind":"checkpoint","id":"75000000-0000-4000-8000-000000004030"},"precondition":{"kind":"revision","revision":0},"payload":{"next_concrete_action":"Check section 3"}}`
+	if rep := st.Dispatch(auth, []byte(cpUpdate)); rep.Outcome != protocol.OutcomeCommitted || *rep.CommittedRevision != 1 {
+		t.Fatalf("checkpoint.save revisioned update: %+v", rep)
+	}
+
+	snap, err := st.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var gotBrief *domain.Artifact
+	for i := range snap.Artifacts {
+		if snap.Artifacts[i].ID == citedBriefID {
+			gotBrief = &snap.Artifacts[i]
+		}
+	}
+	if gotBrief == nil || len(gotBrief.Citations) != 1 || len(gotBrief.UnresolvedQuestions) != 1 || len(gotBrief.Assumptions) != 1 || gotBrief.Involvement != domain.InvolvementCritique || gotBrief.Title != "Cited G1 Brief" {
+		t.Fatalf("expected citations, unresolved questions, assumptions, title, and involvement preserved on revisioned artifact.save, got %+v", gotBrief)
+	}
+	if len(snap.Checkpoints) != 1 || snap.Checkpoints[0].TargetKind != "artifact" || snap.Checkpoints[0].TargetID != citedBriefID || snap.Checkpoints[0].AcceptedText != "Reviewed section 1" || snap.Checkpoints[0].ProposedText != "Draft intro" || snap.Checkpoints[0].NextConcreteAct != "Check section 3" {
+		t.Fatalf("expected existing checkpoint fields preserved on partial revisioned update, got %+v", snap.Checkpoints)
+	}
 }

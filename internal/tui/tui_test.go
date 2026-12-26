@@ -180,6 +180,9 @@ func TestTUINoShameTaskLifecycleDragFreeBlocksGoalMemoryAndLiveBackupRestore(t *
 	if m.snap.Tasks[0].State != domain.TaskDropped {
 		t.Fatalf("expected dropped task after 'D', got %s", m.snap.Tasks[0].State)
 	}
+	if countDeadlines(m.snap.Tasks) != 0 {
+		t.Fatalf("expected dropped task excluded from active deadline count, got %d", countDeadlines(m.snap.Tasks))
+	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
 	m = updated.(Model)
 	if m.snap.Tasks[0].State != domain.TaskReady {
@@ -203,6 +206,15 @@ func TestTUINoShameTaskLifecycleDragFreeBlocksGoalMemoryAndLiveBackupRestore(t *
 	m = updated.(Model)
 	if len(m.snap.Blocks) != beforeCount || len(m.snap.Tasks) < 2 {
 		t.Fatalf("expected work block unscheduled without deleting tasks, blocks=%d tasks=%d", len(m.snap.Blocks), len(m.snap.Tasks))
+	}
+	// Unschedule remaining flexible work block and confirm '+' refuses to move pinned/protected buffers
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
+	m = updated.(Model)
+	pinnedStartBefore := m.snap.Blocks[0].StartAt
+	updated, _ = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	m = updated.(Model)
+	if m.snap.Blocks[0].StartAt != pinnedStartBefore {
+		t.Fatalf("expected pinned/protected block anchored when no flexible block remains, got %s -> %s", pinnedStartBefore, m.snap.Blocks[0].StartAt)
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
 	m = updated.(Model)
