@@ -192,6 +192,19 @@ func TestAPIRSVPBackupRestoreAndMonotonicBundles(t *testing.T) {
 	}
 	backupJSON := recExp.Body.String()
 
+	// Non-destructive backup verification (/api/v1/backups/verify) must NOT cancel queued RSVP outbox write
+	reqVer := httptest.NewRequest("POST", "/api/v1/backups/verify", strings.NewReader(backupJSON))
+	reqVer.Header.Set("Authorization", "Bearer test-owner-secret")
+	recVer := httptest.NewRecorder()
+	h.ServeHTTP(recVer, reqVer)
+	if recVer.Code != http.StatusOK || !strings.Contains(recVer.Body.String(), `"rehearsal_only":true`) || !strings.Contains(recVer.Body.String(), `"quarantined_outbox_count":1`) {
+		t.Fatalf("expected 200 read-only backup verify reporting 1 active outbox effect, got %d: %s", recVer.Code, recVer.Body.String())
+	}
+	snapMid, sErr := st.Snapshot()
+	if sErr != nil || len(snapMid.Outbox) == 0 || snapMid.Outbox[0].State != "queued" {
+		t.Fatalf("expected queued RSVP outbox effect preserved after /api/v1/backups/verify, got %+v err=%v", snapMid.Outbox, sErr)
+	}
+
 	reqRes := httptest.NewRequest("POST", "/api/v1/backups/restore", strings.NewReader(backupJSON))
 	reqRes.Header.Set("Authorization", "Bearer test-owner-secret")
 	recRes := httptest.NewRecorder()

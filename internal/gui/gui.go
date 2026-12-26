@@ -397,6 +397,8 @@ func (ui *UI) cycleEventRSVP(ev domain.CalendarEvent) {
 	ui.refresh()
 	if rep.Outcome == protocol.OutcomeCommitted {
 		ui.statusText = fmt.Sprintf("Updated attendee RSVP for %q -> %s [0 personal reason required · PRV-006].", ev.Title, nextStatus)
+	} else if rep.Error != nil {
+		ui.statusText = fmt.Sprintf("RSVP refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -565,17 +567,17 @@ func (ui *UI) runWatermarkedBackupPreview() {
 		ui.statusText = "Backup export failed: " + err.Error()
 		return
 	}
-	rcpt, rErr := ui.store.RestoreManagedBackup(bkp, time.Now().UTC())
+	rcpt, rErr := ui.store.VerifyManagedBackupPreview(bkp, time.Now().UTC())
 	ui.refresh()
 	if rErr != nil {
-		ui.statusText = "Backup restore quarantined: " + rErr.Error()
+		ui.statusText = "Backup verification quarantined: " + rErr.Error()
 		return
 	}
 	ui.backupSummary = fmt.Sprintf(
-		"Watermarked Backup %s · Epoch %d · Watermark Gen %d · Restored: %d · Fenced skipped: %d · Outbox quarantined: %d",
+		"Watermarked Backup %s (read-only rehearsal) · Epoch %d · Watermark Gen %d · Restorable: %d · Fenced skipped: %d · Outbox would quarantine: %d",
 		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
 	)
-	ui.statusText = "Exported & verified 14-day watermarked encrypted backup restore (fences preserved · PRV-017)."
+	ui.statusText = "Exported & verified 14-day watermarked encrypted backup in read-only rehearsal (live outbox untouched · PRV-017)."
 }
 
 func (ui *UI) runScopedErasurePreview() {
@@ -924,21 +926,30 @@ func (ui *UI) layoutPlans(gtx layout.Context) layout.Dimensions {
 		for i, ev := range ui.snap.Events {
 			idx := i
 			event := ev
-			rsvp := event.AttendeeStatus
-			if rsvp == "" {
-				rsvp = "accepted"
+			roleBadge := "Organizer"
+			if !event.OrganizerSelf {
+				rsvp := event.AttendeeStatus
+				if rsvp == "" {
+					rsvp = "accepted"
+				}
+				roleBadge = "RSVP: " + rsvp
 			}
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					row := []layout.FlexChild{
 						layout.Flexed(1, ui.bodyLine(
-							fmt.Sprintf("● Appointment %s–%s · %s [%s · %s · RSVP: %s]",
-								guiShortTime(event.StartAt), guiShortTime(event.EndAt), event.Title, event.Source, event.SourceState, rsvp),
+							fmt.Sprintf("● Appointment %s–%s · %s [%s · %s · %s]",
+								guiShortTime(event.StartAt), guiShortTime(event.EndAt), event.Title, event.Source, event.SourceState, roleBadge),
 							ui.pal.Ink,
 						)),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-						layout.Rigid(ui.touchButton(&ui.eventRSVPBtn[idx], "Cycle RSVP (0 Reason)", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
-					)
+					}
+					if !event.OrganizerSelf {
+						row = append(row,
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(ui.touchButton(&ui.eventRSVPBtn[idx], "Cycle RSVP (0 Reason)", theme.MustNRGBA(ui.pal.SurfaceWarm), theme.MustNRGBA(ui.pal.Ink))),
+						)
+					}
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
 				})
 			}))
 		}

@@ -165,6 +165,10 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	return s.snapshotLockedTx(tx)
+}
+
+func (s *Store) snapshotLockedTx(tx *sql.Tx) (Snapshot, error) {
 	tasks, err := loadAllOfKindTx[domain.Task](s, tx, "task")
 	if err != nil {
 		return Snapshot{}, err

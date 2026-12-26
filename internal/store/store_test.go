@@ -442,13 +442,128 @@ func TestTransactionalManagedBackupRestoreQuarantineFencesAndRestartDurability(t
 		t.Fatalf("expected stale watermark backup refused with state_conflict, got %v", staleErr)
 	}
 
-	// Retiring epoch MUST quarantine retired-epoch backup
+	// Fresh vault sharing keyring at generation 1 restoring gen-2 backup MUST advance watermark to 2
 	bkpGen2, err := st.ExportManagedBackup(24 * time.Hour)
 	if err != nil {
 		t.Fatalf("export gen2 backup: %v", err)
 	}
+	freshSt, err := Open(":memory:", contentKey, epochKey, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open fresh store: %v", err)
+	}
+	defer freshSt.Close()
+	if _, fErr := freshSt.RestoreManagedBackup(bkpGen2, time.Now().UTC()); fErr != nil {
+		t.Fatalf("expected fresh store restore of gen2 backup to succeed, got %v", fErr)
+	}
+	if freshSt.ErasureGeneration() != 2 {
+		t.Fatalf("expected fresh store erasure_generation advanced to 2 after restore, got %d", freshSt.ErasureGeneration())
+	}
+	if _, oldErr := freshSt.RestoreManagedBackup(bkp, time.Now().UTC()); domain.CodeOf(oldErr) != domain.ErrStateConflict {
+		t.Fatalf("expected older gen-1 backup refused after fresh store watermark advanced to 2, got %v", oldErr)
+	}
+
+	// Retiring epoch MUST quarantine retired-epoch backup
 	st.RetireEpoch(1)
 	if _, epErr := st.RestoreManagedBackup(bkpGen2, time.Now().UTC()); domain.CodeOf(epErr) != domain.ErrEpochRetired {
 		t.Fatalf("expected retired-epoch backup refused with epoch_retired, got %v", epErr)
+	}
+}
+
+func TestManagedBackupAEADAuthenticationRehearsalImportPreservationAndSharedDBBundleRevisions(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "agenda-shared-test.db")
+	contentKey, epochKey, err := ResolveOrCreateLocalKeyring(dbPath, "", "")
+	if err != nil {
+		t.Fatalf("keyring: %v", err)
+	}
+
+	st1, err := Open(dbPath, contentKey, epochKey, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open st1: %v", err)
+	}
+	defer st1.Close()
+
+	st2, err := Open(dbPath, contentKey, epochKey, "linux-gui", nil)
+	if err != nil {
+		t.Fatalf("open st2: %v", err)
+	}
+	defer st2.Close()
+
+	// Concurrent store handles sharing one SQLite database must never reuse or lower bundle_revision
+	gotRevs := make([]int64, 0, 4)
+	for _, handle := range []*Store{st1, st1, st2, st1} {
+		r, rErr := handle.NextBundleRevision()
+		if rErr != nil {
+			t.Fatalf("NextBundleRevision: %v", rErr)
+		}
+		gotRevs = append(gotRevs, r)
+	}
+	for i, want := range []int64{1, 2, 3, 4} {
+		if gotRevs[i] != want {
+			t.Fatalf("expected strictly monotonic shared-DB revisions [1 2 3 4], got %v", gotRevs)
+		}
+	}
+
+	auth := protocol.AuthContext{PrincipalScope: "owner:local", DeviceID: "linux-host", OwnerEpoch: 1, LocalOwner: true}
+
+	// Commit an ICS import before backup -> verify fingerprints and undo batch survive restore
+	rawICS := []byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:backup-ics-1@agenda.local\r\nDTSTART:20261226T090000Z\r\nDTEND:20261226T100000Z\r\nSUMMARY:Imported Focus Workshop\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	prev, err := st1.PreviewICSImport("ics-test-src", rawICS)
+	if err != nil {
+		t.Fatalf("PreviewICSImport: %v", err)
+	}
+	batch, err := st1.CommitICSImport(auth, prev.PreviewID, prev.SourceDigest)
+	if err != nil {
+		t.Fatalf("CommitICSImport: %v", err)
+	}
+
+	bkp, err := st1.ExportManagedBackup(14 * 24 * time.Hour)
+	if err != nil {
+		t.Fatalf("ExportManagedBackup: %v", err)
+	}
+
+	// Tampering with outer OwnerEpoch, ErasureWatermark, or ExpiresAt MUST fail AEAD authentication
+	tamperedEpoch := bkp
+	tamperedEpoch.OwnerEpoch = 99
+	if tErr := st1.VerifyBackupRestoreEligibility(tamperedEpoch, time.Now().UTC()); domain.CodeOf(tErr) != domain.ErrInvalidInput {
+		t.Fatalf("expected tampered OwnerEpoch rejected with invalid_input, got %v", tErr)
+	}
+	tamperedWatermark := bkp
+	tamperedWatermark.ErasureWatermark = 99
+	if tErr := st1.VerifyBackupRestoreEligibility(tamperedWatermark, time.Now().UTC()); domain.CodeOf(tErr) != domain.ErrInvalidInput {
+		t.Fatalf("expected tampered ErasureWatermark rejected with invalid_input, got %v", tErr)
+	}
+	tamperedExpiry := bkp
+	tamperedExpiry.ExpiresAt = time.Now().UTC().Add(365 * 24 * time.Hour).Format(time.RFC3339)
+	if tErr := st1.VerifyBackupRestoreEligibility(tamperedExpiry, time.Now().UTC()); domain.CodeOf(tErr) != domain.ErrInvalidInput {
+		t.Fatalf("expected tampered ExpiresAt rejected with invalid_input, got %v", tErr)
+	}
+
+	// Queue a live external provider effect and verify VerifyManagedBackupPreview does NOT cancel it!
+	liveEvent := `{"schema_version":"1","command_id":"10000000-0000-4000-8000-000000003001","idempotency_key":"20000000-0000-4000-8000-000000003001","operation":"event.create","target":{"kind":"event","id":"40000000-0000-4000-8000-000000003001"},"precondition":{"kind":"absent"},"payload":{"title":"Live Pending Sync","start_at":"2026-12-28T10:00:00+09:00","end_at":"2026-12-28T11:00:00+09:00","zone":"Asia/Seoul","source":"google_calendar","organizer_self":true}}`
+	_ = st1.Dispatch(auth, []byte(liveEvent))
+
+	rehearsal, err := st1.VerifyManagedBackupPreview(bkp, time.Now().UTC())
+	if err != nil || !rehearsal.RehearsalOnly || rehearsal.QuarantinedOutboxCount != 1 {
+		t.Fatalf("expected read-only backup rehearsal reporting 1 would-quarantine effect, got %+v err=%v", rehearsal, err)
+	}
+	snapAfterRehearsal, err := st1.Snapshot()
+	if err != nil || len(snapAfterRehearsal.Outbox) == 0 || snapAfterRehearsal.Outbox[0].State != "queued" {
+		t.Fatalf("expected live queued outbox write untouched by VerifyManagedBackupPreview, got %+v err=%v", snapAfterRehearsal.Outbox, err)
+	}
+
+	// Now run live RestoreManagedBackup -> must preserve ICS duplicate fingerprints AND undo batch receipt
+	if _, err := st1.RestoreManagedBackup(bkp, time.Now().UTC()); err != nil {
+		t.Fatalf("RestoreManagedBackup: %v", err)
+	}
+	rePrev, err := st1.PreviewICSImport("ics-test-src", rawICS)
+	if err != nil {
+		t.Fatalf("re-preview after restore: %v", err)
+	}
+	if rePrev.DuplicateCount != 1 || rePrev.MappedCount != 0 {
+		t.Fatalf("expected restored ICS fingerprints to prevent duplicate re-import, got dup=%d mapped=%d", rePrev.DuplicateCount, rePrev.MappedCount)
+	}
+	if uErr := st1.UndoICSImportBatch(batch.BatchID); uErr != nil {
+		t.Fatalf("expected restored ICS batch undo to succeed cleanly, got %v", uErr)
 	}
 }

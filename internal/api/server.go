@@ -98,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/archive/export", s.requireAuth(s.handleArchiveExport))
 	mux.HandleFunc("POST /api/v1/erasure", s.requireAuth(s.handleErasure))
 	mux.HandleFunc("POST /api/v1/backups/export", s.requireAuth(s.handleBackupExport))
+	mux.HandleFunc("POST /api/v1/backups/verify", s.requireAuth(s.handleBackupVerify))
 	mux.HandleFunc("POST /api/v1/backups/restore", s.requireAuth(s.handleBackupRestore))
 	mux.HandleFunc("POST /api/v1/bundles/issue", s.requireAuth(s.handleBundleIssue))
 	mux.HandleFunc("GET /api/v1/plugins", s.requireAuth(s.handlePluginsList))
@@ -356,6 +357,20 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, bkp)
+}
+
+func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
+	var bkp store.ManagedBackup
+	if err := decodeBoundedJSON(r.Body, 4*1024*1024, "managed backup payload exceeds 4 MiB limit", "invalid managed backup envelope", &bkp); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	rcpt, err := s.store.VerifyManagedBackupPreview(bkp, time.Now().UTC())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rcpt)
 }
 
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {

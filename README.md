@@ -72,7 +72,7 @@ and its concrete requirements in the [product contract](docs/spec/product.md).
   `/api/v1/schedule/import-preview`, `/api/v1/schedule/import-commit`,
   `/api/v1/schedule/import-undo`, `/api/v1/schedule/export.ics`,
   `/api/v1/archive/export`, `/api/v1/erasure`, `/api/v1/backups/export`,
-  `/api/v1/backups/restore`,
+  `/api/v1/backups/verify`, `/api/v1/backups/restore`,
   `/api/v1/bundles/issue`, `/api/v1/plugins`, `/api/v1/plugins/invoke`, and
   `/api/v1/diagnostics`).
 - **Three accessible client surfaces** (`internal/tui`, `internal/gui`, `web/`):

@@ -215,11 +215,12 @@ func (s *Store) ErasureGeneration() int64  { s.mu.Lock(); defer s.mu.Unlock(); r
 func (s *Store) NextBundleRevision() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.bundleRev + 1
-	if _, err := s.db.Exec(`
-		INSERT INTO store_meta (key, int_val) VALUES ('bundle_revision', ?)
-		ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val
-	`, next); err != nil {
+	var next int64
+	if err := s.db.QueryRow(`
+		INSERT INTO store_meta (key, int_val) VALUES ('bundle_revision', 1)
+		ON CONFLICT(key) DO UPDATE SET int_val = store_meta.int_val + 1
+		RETURNING int_val
+	`).Scan(&next); err != nil {
 		return 0, domain.NewError(domain.ErrStorageUnavailable, err.Error())
 	}
 	s.bundleRev = next

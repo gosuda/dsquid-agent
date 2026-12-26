@@ -446,6 +446,12 @@ func (m *Model) cyclePrimaryEventRSVP() {
 		return
 	}
 	ev := m.snap.Events[0]
+	for _, candidate := range m.snap.Events {
+		if !candidate.OrganizerSelf {
+			ev = candidate
+			break
+		}
+	}
 	nextStatus := "tentative"
 	switch ev.AttendeeStatus {
 	case "accepted":
@@ -735,17 +741,17 @@ func (m *Model) runWatermarkedBackupRehearsal() {
 		m.statusBanner = "Managed backup export failed: " + err.Error()
 		return
 	}
-	rcpt, rErr := m.store.RestoreManagedBackup(bkp, time.Now().UTC())
+	rcpt, rErr := m.store.VerifyManagedBackupPreview(bkp, time.Now().UTC())
 	m.refreshSnapshot()
 	if rErr != nil {
-		m.statusBanner = "Managed backup restore quarantined: " + rErr.Error()
+		m.statusBanner = "Managed backup verification quarantined: " + rErr.Error()
 		return
 	}
 	m.backupSummary = fmt.Sprintf(
-		"Watermarked Backup %s · Epoch %d · Watermark Gen %d · Restored %d aggregates · Fenced skipped: %d · Outbox quarantined: %d",
+		"Watermarked Backup %s (read-only rehearsal) · Epoch %d · Watermark Gen %d · Restorable %d aggregates · Fenced skipped: %d · Outbox would quarantine: %d",
 		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
 	)
-	m.statusBanner = "Exported & verified 14-day watermarked encrypted backup restore (fences preserved, outbox quarantined · PRV-017)."
+	m.statusBanner = "Exported & verified 14-day watermarked encrypted backup in read-only rehearsal (live outbox & imports untouched · PRV-017)."
 }
 
 func (m *Model) runScopedErasureRehearsal() {
