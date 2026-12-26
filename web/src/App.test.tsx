@@ -49,7 +49,7 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Mindful (25m)' }));
     expect(screen.getByText(/Why now:/i)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: /Pause & Ground/i })[0]!);
-    expect(screen.getRole ? screen.getByRole('dialog', { name: /Quiet Rest/i }) : screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /Quiet Rest/i })).toBeInTheDocument();
     expect(screen.getByText(/Mindful: Paused/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Return to Workspace/i }));
 
