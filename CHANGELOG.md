@@ -90,14 +90,21 @@ Web host API coverage.
 
 ### `v0.2.0` CLI & surface quick-reference updates
 
-- **Headless `0600` departure archive & sanitized `Busy` `.ics` export**
-  (`cmd/agenda`):
+- **Headless `0600` departure archive & `.ics` export** (`cmd/agenda`):
+  `-busy-only` defaults to `true` (pass `-busy-only=false` to retain full public
+  event titles instead of generic `Busy` blocks). Headless export leaves empty
+  databases untouched unless `-seed-demo` is explicitly supplied:
   ```sh
   go build -o agenda ./cmd/agenda
+
+  # Export an existing persistent vault (0600 JSON archive + Busy .ics)
   ./agenda -db agenda.sqlite \
     -export-archive departure-archive.json \
-    -export-ics busy-schedule.ics \
-    -busy-only
+    -export-ics busy-schedule.ics
+
+  # Full event titles (.ics) or one-shot synthetic demo export on a fresh path
+  ./agenda -db agenda.sqlite -export-ics full-schedule.ics -busy-only=false
+  ./agenda -db demo.sqlite -seed-demo -export-archive demo-archive.json
   ```
 - **Expanded `cmd/agenda-tui` keyboard controls**: `P` pauses an active task and
   `D` drops a task with zero penalty (`x` / `Enter` restores or completes); `-`
@@ -108,6 +115,20 @@ Web host API coverage.
   streak penalties; `y` cycles zero-reason attendee RSVP; `M` / `F` save or
   forget explicit accommodation memories; `B` / `L` run read-only watermarked
   backup verification or live quarantined backup restoration.
+- **Expanded `cmd/agenda-gui` desktop controls**: `>= 44dp` buttons for task
+  `Pause`, `Drop (0 Penalty)`, and `Restore`; *Plans* view pills (`List`, `Day`,
+  `Week`, `Month`), `-15m` / `+15m` drag-free block shifts, `+ 30m Protected
+  Recovery`, `Unschedule`, `Cycle RSVP (0 Reason)`, and goal
+  retire/reactivate; *Library* explicit memory `Save Fact` / `Forget Fact`,
+  `Preview Departure Archive`, `Verify Watermarked Backup`, and `Restore Backup
+  (Quarantine Outbox)`.
+- **Expanded `web/` client controls**: Task `Pause`, `Drop (0 Penalty)`, and
+  `Restore` on *Today*; `Attendee RSVP` zero-reason selector; `LIST` / `DAY`
+  (instant-sorted timeline) / `WEEK` / `MONTH` *Plans* views with `-15m` / `+15m`
+  drag-free controls, `+ 30m Protected Recovery`, and `Unschedule`; and
+  *Library* `Remember Accommodation Fact`, `Export Complete Departure Archive`,
+  `Verify Watermarked Backup`, `Restore Verified Backup (Quarantines Outbox)`,
+  and `Inspect Local Diagnostics`.
 
 ## [v0.1.0] - 2026-12-26 (Initial Foundational Pre-Release)
 
