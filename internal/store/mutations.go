@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -390,9 +391,23 @@ func (s *Store) applyDomainMutationTx(
 		if err := domain.ValidateTitle(title); err != nil {
 			return 0, nil, err
 		}
-		src := strField(payload, "source")
-		if src == "" {
-			src = "native"
+		allDay, _ := payload["all_day"].(bool)
+		startAt := strField(payload, "start_at")
+		endAt := strField(payload, "end_at")
+		if err := domain.ValidateEventInterval(allDay, startAt, endAt); err != nil {
+			return 0, nil, err
+		}
+		src := defaultStr(strField(payload, "source"), "native")
+		if src != "native" && src != "google_calendar" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "source", "source must be native or google_calendar")
+		}
+		availability := defaultStr(strField(payload, "availability"), "busy")
+		if availability != "busy" && availability != "free" && availability != "tentative" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "availability", "availability must be busy, free, or tentative")
+		}
+		visibility := defaultStr(strField(payload, "visibility"), "default")
+		if visibility != "default" && visibility != "private" && visibility != "public" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "visibility", "visibility must be default, private, or public")
 		}
 		organizerSelf := true
 		if rawOrg, has := payload["organizer_self"].(bool); has {
@@ -406,21 +421,20 @@ func (s *Store) applyDomainMutationTx(
 				srcState = domain.EventProviderSynced
 			}
 		}
-		allDay, _ := payload["all_day"].(bool)
 		ev := domain.CalendarEvent{
 			ID:               env.Target.ID,
 			Revision:         0,
 			CalendarID:       defaultStr(strField(payload, "calendar_id"), "cal-primary"),
 			Title:            title,
 			AllDay:           allDay,
-			StartAt:          strField(payload, "start_at"),
-			EndAt:            strField(payload, "end_at"),
+			StartAt:          startAt,
+			EndAt:            endAt,
 			Zone:             defaultStr(strField(payload, "zone"), "Asia/Seoul"),
 			Location:         strField(payload, "location"),
 			PublicNotes:      strField(payload, "public_notes"),
 			PrivatePrepNotes: strField(payload, "private_prep_notes"),
-			Availability:     defaultStr(strField(payload, "availability"), "busy"),
-			Visibility:       defaultStr(strField(payload, "visibility"), "default"),
+			Availability:     availability,
+			Visibility:       visibility,
 			OrganizerSelf:    organizerSelf,
 			AttendeeStatus:   strField(payload, "attendee_status"),
 			Source:           src,
@@ -451,6 +465,11 @@ func (s *Store) applyDomainMutationTx(
 		if !ev.OrganizerSelf && ev.Source != "native" {
 			return 0, nil, domain.NewError(domain.ErrAuthorityDenied, "cannot move event organized by another person")
 		}
+		newStart := strField(payload, "start_at")
+		newEnd := strField(payload, "end_at")
+		if err := domain.ValidateEventInterval(ev.AllDay, newStart, newEnd); err != nil {
+			return 0, nil, err
+		}
 		rev, err := domain.NextRevision(ev.Revision)
 		if err != nil {
 			return 0, nil, err
@@ -462,8 +481,8 @@ func (s *Store) applyDomainMutationTx(
 		}
 		if ev.Source == "google_calendar" {
 			// CAL-009: Preserve last-confirmed start/end until provider confirms!
-			ev.DesiredStartAt = strField(payload, "start_at")
-			ev.DesiredEndAt = strField(payload, "end_at")
+			ev.DesiredStartAt = newStart
+			ev.DesiredEndAt = newEnd
 			ev.SourceState = domain.EventProviderPending
 			effID := "eff-" + uuid.NewString()
 			effectIDs = append(effectIDs, effID)
@@ -471,8 +490,8 @@ func (s *Store) applyDomainMutationTx(
 				return 0, nil, err
 			}
 		} else {
-			ev.StartAt = strField(payload, "start_at")
-			ev.EndAt = strField(payload, "end_at")
+			ev.StartAt = newStart
+			ev.EndAt = newEnd
 		}
 		if err := s.putAggregateTx(tx, "event", ev.ID, ev.Revision, false, ev, now); err != nil {
 			return 0, nil, err
@@ -524,7 +543,17 @@ func (s *Store) applyDomainMutationTx(
 		if err := domain.ValidateTitle(title); err != nil {
 			return 0, nil, err
 		}
+		startAt := strField(payload, "start_at")
+		endAt := strField(payload, "end_at")
+		if err := domain.ValidateEventInterval(false, startAt, endAt); err != nil {
+			return 0, nil, err
+		}
 		role := domain.BlockRole(defaultStr(strField(payload, "role"), string(domain.BlockRoleWork)))
+		switch role {
+		case domain.BlockRoleWork, domain.BlockRolePreparation, domain.BlockRoleTravel, domain.BlockRoleTransition, domain.BlockRoleRecovery:
+		default:
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "role", "role must be work, preparation, travel, transition, or recovery")
+		}
 		flexible := true
 		if fl, ok := payload["flexible"].(bool); ok {
 			flexible = fl
@@ -540,8 +569,8 @@ func (s *Store) applyDomainMutationTx(
 			Revision:      0,
 			Title:         title,
 			Role:          role,
-			StartAt:       strField(payload, "start_at"),
-			EndAt:         strField(payload, "end_at"),
+			StartAt:       startAt,
+			EndAt:         endAt,
 			Zone:          defaultStr(strField(payload, "zone"), "Asia/Seoul"),
 			Flexible:      flexible,
 			Pinned:        pinned,
@@ -725,43 +754,154 @@ func (s *Store) applyDomainMutationTx(
 		return 1, effectIDs, nil
 
 	case protocol.OpCheckpointSave:
+		nextRev := int64(0)
+		var existing domain.Checkpoint
+		isUpdate := false
+		if env.Precondition.Kind == "absent" {
+			if err := s.requireAbsentTx(tx, "checkpoint", env.Target.ID); err != nil {
+				return 0, nil, err
+			}
+		} else {
+			expRev, err := expectedRevision(env)
+			if err != nil {
+				return 0, nil, err
+			}
+			if err := s.loadAggregateAtRevisionTx(tx, "checkpoint", env.Target.ID, expRev, &existing); err != nil {
+				return 0, nil, err
+			}
+			nextRev, err = domain.NextRevision(existing.Revision)
+			if err != nil {
+				return 0, nil, err
+			}
+			isUpdate = true
+		}
+		acceptedText := existing.AcceptedText
+		if raw, has := payload["accepted_text"]; has {
+			acceptedText, _ = raw.(string)
+		}
+		proposedText := existing.ProposedText
+		if raw, has := payload["proposed_text"]; has {
+			proposedText, _ = raw.(string)
+		}
+		nextAct := existing.NextConcreteAct
+		if raw, has := payload["next_concrete_action"]; has {
+			nextAct, _ = raw.(string)
+		}
+		if strings.TrimSpace(acceptedText) == "" && strings.TrimSpace(nextAct) == "" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "next_concrete_action", "checkpoint requires accepted_text or next_concrete_action")
+		}
+		defaultKind := "task"
+		if isUpdate && existing.TargetKind != "" {
+			defaultKind = existing.TargetKind
+		}
+		targetKind := defaultStr(strField(payload, "target_kind"), defaultKind)
+		if targetKind != "task" && targetKind != "artifact" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "target_kind", "target_kind must be task or artifact")
+		}
+		targetID := existing.TargetID
+		if raw, has := payload["target_id"]; has {
+			targetID, _ = raw.(string)
+		}
 		cp := domain.Checkpoint{
 			ID:              env.Target.ID,
-			Revision:        0,
-			TargetKind:      defaultStr(strField(payload, "target_kind"), "task"),
-			TargetID:        strField(payload, "target_id"),
-			AcceptedText:    strField(payload, "accepted_text"),
-			ProposedText:    strField(payload, "proposed_text"),
-			NextConcreteAct: strField(payload, "next_concrete_action"),
+			Revision:        nextRev,
+			TargetKind:      targetKind,
+			TargetID:        targetID,
+			AcceptedText:    acceptedText,
+			ProposedText:    proposedText,
+			NextConcreteAct: nextAct,
 			UpdatedAt:       now,
 		}
 		if err := s.putAggregateTx(tx, "checkpoint", cp.ID, cp.Revision, false, cp, now); err != nil {
 			return 0, nil, err
 		}
-		return 0, effectIDs, nil
+		return cp.Revision, effectIDs, nil
 
 	case protocol.OpArtifactSave:
-		inv := domain.InvolvementMode(defaultStr(strField(payload, "involvement"), string(domain.InvolvementDraft)))
+		nextRev := int64(0)
+		var existing domain.Artifact
+		isUpdate := false
+		if env.Precondition.Kind == "absent" {
+			if err := s.requireAbsentTx(tx, "artifact", env.Target.ID); err != nil {
+				return 0, nil, err
+			}
+		} else {
+			expRev, err := expectedRevision(env)
+			if err != nil {
+				return 0, nil, err
+			}
+			if err := s.loadAggregateAtRevisionTx(tx, "artifact", env.Target.ID, expRev, &existing); err != nil {
+				return 0, nil, err
+			}
+			nextRev, err = domain.NextRevision(existing.Revision)
+			if err != nil {
+				return 0, nil, err
+			}
+			isUpdate = true
+		}
+		defaultKind := "brief"
+		if isUpdate && existing.Kind != "" {
+			defaultKind = existing.Kind
+		}
+		kind := defaultStr(strField(payload, "kind"), defaultKind)
+		if kind != "brief" && kind != "draft" && kind != "note" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "kind", "artifact kind must be brief, draft, or note")
+		}
+		defaultTitle := "Untitled note"
+		if isUpdate && existing.Title != "" {
+			defaultTitle = existing.Title
+		}
+		title := defaultStr(strField(payload, "title"), defaultTitle)
+		if err := domain.ValidateTitle(title); err != nil {
+			return 0, nil, err
+		}
+		defaultInv := string(domain.InvolvementDraft)
+		if isUpdate && existing.Involvement != "" {
+			defaultInv = string(existing.Involvement)
+		}
+		inv := domain.InvolvementMode(defaultStr(strField(payload, "involvement"), defaultInv))
+		if !inv.IsValid() {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "involvement", "invalid involvement mode")
+		}
+		body := existing.Body
+		if rawBody, has := payload["body"]; has {
+			body, _ = rawBody.(string)
+		}
+		originThread := strField(payload, "origin_thread_id")
+		if originThread == "" {
+			originThread = existing.OriginThreadID
+		}
 		art := domain.Artifact{
-			ID:             env.Target.ID,
-			Revision:       0,
-			Kind:           defaultStr(strField(payload, "kind"), "brief"),
-			Title:          defaultStr(strField(payload, "title"), "Untitled note"),
-			Body:           strField(payload, "body"),
-			Involvement:    inv,
-			OriginThreadID: strField(payload, "origin_thread_id"),
-			UpdatedAt:      now,
+			ID:                  env.Target.ID,
+			Revision:            nextRev,
+			Kind:                kind,
+			Title:               title,
+			Body:                body,
+			Citations:           existing.Citations,
+			UnresolvedQuestions: existing.UnresolvedQuestions,
+			Assumptions:         existing.Assumptions,
+			Involvement:         inv,
+			SourceChanged:       existing.SourceChanged,
+			OriginThreadID:      originThread,
+			UpdatedAt:           now,
 		}
 		if err := s.putAggregateTx(tx, "artifact", art.ID, art.Revision, false, art, now); err != nil {
 			return 0, nil, err
 		}
-		return 0, effectIDs, nil
+		return art.Revision, effectIDs, nil
 
 	case protocol.OpMemorySave:
+		if err := s.requireAbsentTx(tx, "memory", env.Target.ID); err != nil {
+			return 0, nil, err
+		}
+		statement := strField(payload, "statement")
+		if err := domain.ValidateTitle(statement); err != nil {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "statement", err.Error())
+		}
 		mem := domain.MemoryFact{
 			ID:        env.Target.ID,
 			Revision:  0,
-			Statement: strField(payload, "statement"),
+			Statement: statement,
 			Source:    defaultStr(strField(payload, "source"), "explicit_user_entry"),
 			Purpose:   defaultStr(strField(payload, "purpose"), "user_chosen_accommodation"),
 			Accepted:  true,
@@ -795,10 +935,17 @@ func (s *Store) applyDomainMutationTx(
 		return rev, effectIDs, nil
 
 	case protocol.OpPriorityReject:
+		if err := s.requireAbsentTx(tx, "rejected_priority", env.Target.ID); err != nil {
+			return 0, nil, err
+		}
+		itemID := strings.TrimSpace(strField(payload, "item_id"))
+		if itemID == "" {
+			return 0, nil, domain.NewFieldError(domain.ErrInvalidInput, "item_id", "priority.reject requires non-empty item_id")
+		}
 		rp := domain.RejectedPriority{
 			ID:     env.Target.ID,
 			Scope:  defaultStr(strField(payload, "scope"), "today"),
-			ItemID: strField(payload, "item_id"),
+			ItemID: itemID,
 			Reason: strField(payload, "reason"),
 			At:     now,
 		}

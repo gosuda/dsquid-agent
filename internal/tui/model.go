@@ -68,22 +68,23 @@ type Model struct {
 	height         int
 	cursor         int
 
-	capturing         bool
-	capturePrompt     string
-	captureKind       string // "task" | "ask" | "search" | "checkpoint"
-	searchQuery       string
-	involvement       domain.InvolvementMode
-	lastAgentReply    *dalgona.TurnResponse
-	lastResearchArt   *domain.Artifact
-	lastPluginSummary string
-	lastImportBatchID string
-	exportPreview     string
-	boundaryOpen      bool
-	bundleSummary     string
-	backupSummary     string
-	erasureSummary    string
-	compatMatrix      []calendar.CompatibilityEntry
-	statusBanner      string
+	capturing          bool
+	capturePrompt      string
+	captureKind        string // "task" | "ask" | "search" | "checkpoint" | "memory"
+	searchQuery        string
+	involvement        domain.InvolvementMode
+	lastAgentReply     *dalgona.TurnResponse
+	lastResearchArt    *domain.Artifact
+	lastPluginSummary  string
+	lastImportBatchID  string
+	lastVerifiedBackup *store.ManagedBackup
+	exportPreview      string
+	boundaryOpen       bool
+	bundleSummary      string
+	backupSummary      string
+	erasureSummary     string
+	compatMatrix       []calendar.CompatibilityEntry
+	statusBanner       string
 }
 
 // New constructs a TUI Model connected to the local owner Store and optional Dalgona adapter.
@@ -174,6 +175,8 @@ func (m Model) handleCaptureKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusBanner = fmt.Sprintf("Filtered unlocked tasks in memory for %q (%d match · 0 plaintext search index on disk).", m.searchQuery, len(vt))
 		case "checkpoint":
 			m.saveResumptionCheckpoint(text)
+		case "memory":
+			m.saveExplicitMemoryFact(text)
 		default:
 			m.saveImmediateCapture(text)
 		}
@@ -268,6 +271,18 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.capturePrompt = ""
 		m.statusBanner = "Resumption Checkpoint: Type your next concrete step for when you return and press Enter."
 
+	// Explicit user-authored accommodation memory fact (PRV-002)
+	case "M":
+		m.surface = SurfaceLibrary
+		m.capturing = true
+		m.captureKind = "memory"
+		m.capturePrompt = ""
+		m.statusBanner = "Remember Accommodation Fact (explicit user entry only · 0 inferred diagnoses): Type fact and press Enter."
+
+	// Forget remembered accommodation fact immediately (PRV-003)
+	case "F":
+		m.forgetPrimaryMemoryFact()
+
 	// Unlocked in-memory task search without plaintext search index (PROD-004, PRV-007)
 	case "/":
 		m.capturing = true
@@ -303,15 +318,31 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.statusBanner = fmt.Sprintf("Requested involvement set to %s (changeable anytime without quiz or lock).", m.involvement)
 
-	// Task start / complete / restore on selected item (DOM-004: start NEVER starts a timer!)
+	// Task start / pause / no-shame drop / complete / restore on selected item (DOM-004: start NEVER starts a timer!)
 	case "s":
 		m.transitionSelectedTask(protocol.OpTaskStart)
+	case "P":
+		m.transitionSelectedTask(protocol.OpTaskPause)
+	case "D":
+		m.transitionSelectedTask(protocol.OpTaskDrop)
 	case "x", "enter":
 		if m.surface == SurfacePlans && m.snap.LatestProposal != nil {
 			m.acceptLatestProposal()
 		} else {
 			m.toggleCompleteOrRestoreSelectedTask()
 		}
+
+	// Drag-free keyboard block rescheduling, protected recovery block creation & goal transition (UX-002, PROD-008, DOM-006)
+	case "+", "=":
+		m.shiftPrimaryFlexibleBlock(15)
+	case "-":
+		m.shiftPrimaryFlexibleBlock(-15)
+	case "N":
+		m.addProtectedRecoveryBlock()
+	case "U":
+		m.unschedulePrimaryWorkBlock()
+	case "G":
+		m.cyclePrimaryGoalState()
 
 	// Zero-reason Attendee RSVP cycling on primary calendar event (CAL-007, PRV-006)
 	case "y":
@@ -350,6 +381,8 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.toggleBoundaryInspector()
 	case "B":
 		m.runWatermarkedBackupRehearsal()
+	case "L":
+		m.restoreLastVerifiedBackup()
 	case "E":
 		m.runScopedErasureRehearsal()
 
@@ -373,6 +406,9 @@ func (m *Model) refreshSnapshot() {
 		m.snap = snap
 	}
 	m.auth.OwnerEpoch = m.store.ActiveEpoch()
+	if m.cursor >= m.maxCursor() {
+		m.cursor = maxInt(0, m.maxCursor()-1)
+	}
 }
 
 func (m *Model) maxCursor() int {
@@ -436,6 +472,168 @@ func (m *Model) saveResumptionCheckpoint(nextStep string) {
 	if rep.Outcome == protocol.OutcomeCommitted {
 		m.refreshSnapshot()
 		m.statusBanner = fmt.Sprintf("Saved resumption checkpoint for %q [accepted_by_owner · PROD-009].", targetTitle)
+	}
+}
+
+func (m *Model) saveExplicitMemoryFact(statement string) {
+	payload, _ := json.Marshal(map[string]any{
+		"statement": statement,
+		"source":    "explicit_user_entry",
+		"purpose":   "user_chosen_accommodation",
+	})
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"memory.save","target":{"kind":"memory","id":%q},"precondition":{"kind":"absent"},"payload":%s}`,
+		uuid.NewString(), uuid.NewString(), uuid.NewString(), string(payload))
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.refreshSnapshot()
+		m.statusBanner = fmt.Sprintf("Saved remembered accommodation fact [explicit_user_entry · PRV-002]: %q", statement)
+	} else if rep.Error != nil {
+		m.capturing = true
+		m.captureKind = "memory"
+		m.capturePrompt = statement
+		m.statusBanner = fmt.Sprintf("Memory not saved (%s): %s — input preserved.", rep.Error.Code, rep.Error.Message)
+	}
+}
+
+func (m *Model) forgetPrimaryMemoryFact() {
+	m.surface = SurfaceLibrary
+	if len(m.snap.Memories) == 0 {
+		m.statusBanner = "No remembered facts stored to forget."
+		return
+	}
+	idx := len(m.snap.Memories) - 1
+	if m.cursor >= len(m.snap.Artifacts) && m.cursor-len(m.snap.Artifacts) < len(m.snap.Memories) {
+		idx = m.cursor - len(m.snap.Artifacts)
+	}
+	mem := m.snap.Memories[idx]
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"memory.forget","target":{"kind":"memory","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{}}`,
+		uuid.NewString(), uuid.NewString(), mem.ID, mem.Revision)
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = "Forgot remembered fact and tombstoned encrypted ciphertext immediately (PRV-003)."
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("Forget refused (%s): %s", rep.Error.Code, rep.Error.Message)
+	}
+}
+
+func (m *Model) shiftPrimaryFlexibleBlock(deltaMinutes int) {
+	m.surface = SurfacePlans
+	var target *domain.TimeBlock
+	for i := range m.snap.Blocks {
+		b := &m.snap.Blocks[i]
+		if b.Flexible && !b.Protected && b.Role != domain.BlockRoleRecovery && !b.Pinned {
+			target = b
+			break
+		}
+	}
+	if target == nil {
+		m.statusBanner = "No flexible time block available to shift (pinned & protected buffers stay anchored)."
+		return
+	}
+	startT, err1 := time.Parse(time.RFC3339, target.StartAt)
+	endT, err2 := time.Parse(time.RFC3339, target.EndAt)
+	if err1 != nil || err2 != nil {
+		m.statusBanner = "Cannot shift block with non-RFC3339 timestamps."
+		return
+	}
+	shift := time.Duration(deltaMinutes) * time.Minute
+	newStart := startT.Add(shift).Format(time.RFC3339)
+	newEnd := endT.Add(shift).Format(time.RFC3339)
+	payload, _ := json.Marshal(map[string]any{
+		"start_at": newStart,
+		"end_at":   newEnd,
+		"zone":     target.Zone,
+	})
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"block.move","target":{"kind":"block","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":%s}`,
+		uuid.NewString(), uuid.NewString(), target.ID, target.Revision, string(payload))
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = fmt.Sprintf("Shifted %q %+dm via keyboard-only List control -> %s–%s [UX-002].", target.Title, deltaMinutes, shortTime(newStart), shortTime(newEnd))
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("Block shift refused (%s): %s", rep.Error.Code, rep.Error.Message)
+	}
+}
+
+func (m *Model) addProtectedRecoveryBlock() {
+	m.surface = SurfacePlans
+	startAt := "2026-12-25T17:00:00+09:00"
+	endAt := "2026-12-25T17:30:00+09:00"
+	if n := len(m.snap.Blocks); n > 0 {
+		if lastEnd, err := time.Parse(time.RFC3339, m.snap.Blocks[n-1].EndAt); err == nil {
+			startAt = lastEnd.Add(15 * time.Minute).Format(time.RFC3339)
+			endAt = lastEnd.Add(45 * time.Minute).Format(time.RFC3339)
+		}
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"title":     "Protected sensory decompression buffer",
+		"role":      string(domain.BlockRoleRecovery),
+		"start_at":  startAt,
+		"end_at":    endAt,
+		"zone":      "Asia/Seoul",
+		"flexible":  false,
+		"protected": true,
+	})
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"block.create","target":{"kind":"block","id":%q},"precondition":{"kind":"absent"},"payload":%s}`,
+		uuid.NewString(), uuid.NewString(), uuid.NewString(), string(payload))
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = fmt.Sprintf("Added 30m protected recovery buffer (%s–%s · preserved across replans · PROD-008).", shortTime(startAt), shortTime(endAt))
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("Could not add recovery block (%s): %s", rep.Error.Code, rep.Error.Message)
+	}
+}
+
+func (m *Model) unschedulePrimaryWorkBlock() {
+	m.surface = SurfacePlans
+	var target *domain.TimeBlock
+	for i := range m.snap.Blocks {
+		if m.snap.Blocks[i].Role == domain.BlockRoleWork {
+			target = &m.snap.Blocks[i]
+			break
+		}
+	}
+	if target == nil {
+		m.statusBanner = "No work reservation block scheduled to remove (protected recovery stays intact)."
+		return
+	}
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"block.delete","target":{"kind":"block","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{}}`,
+		uuid.NewString(), uuid.NewString(), target.ID, target.Revision)
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = fmt.Sprintf("Unscheduled work block %q; underlying task and deadline remain safe (DOM-006).", target.Title)
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("Unschedule refused (%s): %s", rep.Error.Code, rep.Error.Message)
+	}
+}
+
+func (m *Model) cyclePrimaryGoalState() {
+	m.surface = SurfacePlans
+	if len(m.snap.Goals) == 0 {
+		m.statusBanner = "No goals configured."
+		return
+	}
+	g := m.snap.Goals[0]
+	next := domain.GoalPaused
+	switch g.State {
+	case domain.GoalActive:
+		next = domain.GoalPaused
+	case domain.GoalPaused:
+		next = domain.GoalRetired
+	default:
+		next = domain.GoalActive
+	}
+	cmd := fmt.Sprintf(`{"schema_version":"1","command_id":%q,"idempotency_key":%q,"operation":"goal.transition","target":{"kind":"goal","id":%q},"precondition":{"kind":"revision","revision":%d},"payload":{"state":%q}}`,
+		uuid.NewString(), uuid.NewString(), g.ID, g.Revision, string(next))
+	rep := m.store.Dispatch(m.auth, []byte(cmd))
+	m.refreshSnapshot()
+	if rep.Outcome == protocol.OutcomeCommitted {
+		m.statusBanner = fmt.Sprintf("Transitioned goal %q -> %s [0 failure badge or streak penalty · PROD-008].", g.Title, next)
+	} else if rep.Error != nil {
+		m.statusBanner = fmt.Sprintf("Goal transition refused (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
 }
 
@@ -525,7 +723,14 @@ func (m *Model) transitionSelectedTask(op string) {
 	rep := m.store.Dispatch(m.auth, []byte(cmd))
 	m.refreshSnapshot()
 	if rep.Outcome == protocol.OutcomeCommitted {
-		m.statusBanner = fmt.Sprintf("Task %q -> active [accepted_by_owner · no automatic timer started].", tk.Title)
+		switch op {
+		case protocol.OpTaskPause:
+			m.statusBanner = fmt.Sprintf("Paused task %q cleanly [0 streak penalty · press 's' anytime to continue].", tk.Title)
+		case protocol.OpTaskDrop:
+			m.statusBanner = fmt.Sprintf("Dropped task %q without shame or debt [press 'x' or Enter anytime to restore].", tk.Title)
+		default:
+			m.statusBanner = fmt.Sprintf("Task %q -> active [accepted_by_owner · no automatic timer started].", tk.Title)
+		}
 	} else if rep.Error != nil {
 		m.statusBanner = fmt.Sprintf("Could not update task (%s): %s", rep.Error.Code, rep.Error.Message)
 	}
@@ -727,7 +932,7 @@ func (m *Model) toggleBoundaryInspector() {
 				bnd.BundleID, rev, bnd.OwnerEpoch, bnd.ValidUntil.Format("2006-01-02"), bnd.Digest[:16],
 			)
 		}
-		m.statusBanner = "Opened Compatibility Matrix, 7-Day Bundle, Watermarked Backup [B] & Scoped Erasure [E] Inspector."
+		m.statusBanner = "Opened Compatibility Matrix, 7-Day Bundle, Watermarked Backup [B]/[L] & Scoped Erasure [E] Inspector."
 	} else {
 		m.statusBanner = "Closed boundary inspector."
 	}
@@ -747,11 +952,32 @@ func (m *Model) runWatermarkedBackupRehearsal() {
 		m.statusBanner = "Managed backup verification quarantined: " + rErr.Error()
 		return
 	}
+	m.lastVerifiedBackup = &bkp
 	m.backupSummary = fmt.Sprintf(
-		"Watermarked Backup %s (read-only rehearsal) · Epoch %d · Watermark Gen %d · Restorable %d aggregates · Fenced skipped: %d · Outbox would quarantine: %d",
+		"Watermarked Backup %s (read-only rehearsal · press [L] for live restore) · Epoch %d · Watermark Gen %d · Restorable %d aggregates · Fenced skipped: %d · Outbox would quarantine: %d",
 		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
 	)
 	m.statusBanner = "Exported & verified 14-day watermarked encrypted backup in read-only rehearsal (live outbox & imports untouched · PRV-017)."
+}
+
+func (m *Model) restoreLastVerifiedBackup() {
+	m.surface = SurfaceLibrary
+	m.boundaryOpen = true
+	if m.lastVerifiedBackup == nil {
+		m.statusBanner = "Press [B] first to export and verify a watermarked backup before live restore."
+		return
+	}
+	rcpt, err := m.store.RestoreManagedBackup(*m.lastVerifiedBackup, time.Now().UTC())
+	m.refreshSnapshot()
+	if err != nil {
+		m.statusBanner = "Live backup restore quarantined: " + err.Error()
+		return
+	}
+	m.backupSummary = fmt.Sprintf(
+		"Restored Watermarked Backup %s (live committed) · Epoch %d · Watermark Gen %d · Restored %d aggregates · Fenced skipped: %d · Outbox quarantined: %d",
+		rcpt.BackupID, rcpt.OwnerEpoch, rcpt.ErasureWatermark, rcpt.RestoredAggregates, rcpt.SkippedFencedTargets, rcpt.QuarantinedOutboxCount,
+	)
+	m.statusBanner = fmt.Sprintf("Restored watermarked backup %s into live store (pending outbox quarantined: %d · erasure fences preserved · PRV-017).", rcpt.BackupID, rcpt.QuarantinedOutboxCount)
 }
 
 func (m *Model) runScopedErasureRehearsal() {

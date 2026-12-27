@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gosuda/dsquid-agent/internal/store"
 )
 
 func TestResolveOwnerTokenEnforcesLoopbackAndRandomness(t *testing.T) {
@@ -68,5 +72,67 @@ func TestPersistEphemeralOwnerTokenFileOwnerOnlyPermissions(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && memInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions on temp token file, got %04o", memInfo.Mode().Perm())
+	}
+}
+
+func TestHeadlessPortabilityExportWritesOwnerOnlyArchiveAndSanitizedICS(t *testing.T) {
+	// Implicit -seed-demo default MUST NOT mutate an empty store during headless export unless explicitly passed
+	if shouldAutoSeedWorkspace(true, false, "archive.json", "") || shouldAutoSeedWorkspace(true, false, "", "out.ics") {
+		t.Fatal("expected headless export without explicit -seed-demo not to auto-seed empty workspace")
+	}
+	if !shouldAutoSeedWorkspace(true, true, "archive.json", "") || !shouldAutoSeedWorkspace(true, false, "", "") {
+		t.Fatal("expected server startup or explicit -seed-demo to allow auto-seeding")
+	}
+
+	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	st.SeedSyntheticDemo()
+
+	var noopOut bytes.Buffer
+	if ran, err := runHeadlessPortabilityExport(st, "", "", true, &noopOut); ran || err != nil {
+		t.Fatalf("expected no-op when export flags are empty, got ran=%v err=%v", ran, err)
+	}
+
+	tmpDir := t.TempDir()
+	archPath := filepath.Join(tmpDir, "departure-archive.json")
+	icsPath := filepath.Join(tmpDir, "sanitized-busy.ics")
+	var out bytes.Buffer
+	ran, err := runHeadlessPortabilityExport(st, archPath, icsPath, true, &out)
+	if !ran || err != nil {
+		t.Fatalf("expected headless portability export to succeed, got ran=%v err=%v", ran, err)
+	}
+
+	for _, p := range []string{archPath, icsPath} {
+		info, statErr := os.Stat(p)
+		if statErr != nil {
+			t.Fatalf("stat %s: %v", p, statErr)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 owner-only mode on %s, got %04o", p, info.Mode().Perm())
+		}
+	}
+
+	rawArch, err := os.ReadFile(archPath)
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	var parsed store.PortableArchive
+	if err := json.Unmarshal(rawArch, &parsed); err != nil {
+		t.Fatalf("unmarshal archive JSON: %v", err)
+	}
+	if parsed.ArchiveFormatVersion != "agenda-archive-v1" || parsed.LiveSecretsIncluded || len(parsed.Snapshot.Tasks) == 0 {
+		t.Fatalf("unexpected portable archive content: %+v", parsed)
+	}
+
+	rawICS, err := os.ReadFile(icsPath)
+	if err != nil {
+		t.Fatalf("read ics: %v", err)
+	}
+	icsStr := string(rawICS)
+	if !strings.Contains(icsStr, "SUMMARY:Busy") || strings.Contains(icsStr, "Camera optional") {
+		t.Fatalf("expected sanitized Busy .ics stripping private prep notes, got:\n%s", icsStr)
 	}
 }

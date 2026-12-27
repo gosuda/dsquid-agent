@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/gosuda/dsquid-agent/internal/domain"
 	"github.com/gosuda/dsquid-agent/internal/store"
 	"github.com/gosuda/dsquid-agent/internal/theme"
 )
@@ -150,5 +151,116 @@ func TestTUIInvariantNavigationDensityDisruptionResearchCheckpointWASIAndErasure
 	m = updated.(Model)
 	if m.snap.ActiveFocus != nil {
 		t.Fatalf("expected active focus nil after unconditional stop '!', got %+v", m.snap.ActiveFocus)
+	}
+}
+
+func TestTUINoShameTaskLifecycleDragFreeBlocksGoalMemoryAndLiveBackupRestore(t *testing.T) {
+	st, err := store.Open(":memory:", nil, nil, "linux-host", nil)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	st.SeedSyntheticDemo()
+
+	m := New(st, nil, theme.ModeLight)
+
+	// 1. Start ('s') -> Pause ('P') -> Drop ('D') -> Restore ('x') on Today task (DOM-004, UX-005)
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	m = updated.(Model)
+	if m.snap.Tasks[0].State != domain.TaskActive {
+		t.Fatalf("expected active task after 's', got %s", m.snap.Tasks[0].State)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'P', Text: "P"})
+	m = updated.(Model)
+	if m.snap.Tasks[0].State != domain.TaskPaused {
+		t.Fatalf("expected paused task after 'P', got %s", m.snap.Tasks[0].State)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'D', Text: "D"})
+	m = updated.(Model)
+	if m.snap.Tasks[0].State != domain.TaskDropped {
+		t.Fatalf("expected dropped task after 'D', got %s", m.snap.Tasks[0].State)
+	}
+	if countDeadlines(m.snap.Tasks) != 0 {
+		t.Fatalf("expected dropped task excluded from active deadline count, got %d", countDeadlines(m.snap.Tasks))
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m = updated.(Model)
+	if m.snap.Tasks[0].State != domain.TaskReady {
+		t.Fatalf("expected restored ready task after 'x', got %s", m.snap.Tasks[0].State)
+	}
+
+	// 2. Drag-free keyboard block shift ('+'), add 30m protected recovery ('N'), unschedule work block ('U'), and cycle Goal ('G')
+	origStart := m.snap.Blocks[0].StartAt
+	updated, _ = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	m = updated.(Model)
+	if m.snap.Blocks[0].StartAt == origStart {
+		t.Fatalf("expected flexible block StartAt shifted +15m from %s", origStart)
+	}
+	beforeCount := len(m.snap.Blocks)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'N', Text: "N"})
+	m = updated.(Model)
+	if len(m.snap.Blocks) != beforeCount+1 {
+		t.Fatalf("expected +1 protected recovery block after 'N', got %d", len(m.snap.Blocks))
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
+	m = updated.(Model)
+	if len(m.snap.Blocks) != beforeCount || len(m.snap.Tasks) < 2 {
+		t.Fatalf("expected work block unscheduled without deleting tasks, blocks=%d tasks=%d", len(m.snap.Blocks), len(m.snap.Tasks))
+	}
+	// Unschedule remaining flexible work block and confirm '+' refuses to move pinned/protected buffers
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
+	m = updated.(Model)
+	pinnedStartBefore := m.snap.Blocks[0].StartAt
+	updated, _ = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	m = updated.(Model)
+	if m.snap.Blocks[0].StartAt != pinnedStartBefore {
+		t.Fatalf("expected pinned/protected block anchored when no flexible block remains, got %s -> %s", pinnedStartBefore, m.snap.Blocks[0].StartAt)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+	m = updated.(Model)
+	if m.snap.Goals[0].State != domain.GoalPaused {
+		t.Fatalf("expected goal paused after 'G', got %s", m.snap.Goals[0].State)
+	}
+
+	// 3. Explicit accommodation memory save ('M') + forget ('F') + Backup verify ('B') -> post-backup task -> Live Restore ('L')
+	initialMem := len(m.snap.Memories)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'M', Text: "M"})
+	m = updated.(Model)
+	for _, r := range "Written notes first" {
+		if r == ' ' {
+			updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+		} else {
+			updated, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		m = updated.(Model)
+	}
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if len(m.snap.Memories) != initialMem+1 {
+		t.Fatalf("expected memory saved via 'M', got %d", len(m.snap.Memories))
+	}
+
+	// Export & verify backup ('B'), then forget memory ('F') + add temporary task, then live restore ('L')
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'B', Text: "B"})
+	m = updated.(Model)
+	tasksAtBackup := len(m.snap.Tasks)
+
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'F', Text: "F"})
+	m = updated.(Model)
+	if len(m.snap.Memories) != initialMem {
+		t.Fatalf("expected memory forgotten via 'F', got %d", len(m.snap.Memories))
+	}
+
+	m.saveImmediateCapture("Ephemeral post-backup task")
+	if len(m.snap.Tasks) != tasksAtBackup+1 {
+		t.Fatalf("expected post-backup task created")
+	}
+
+	// Live restore ('L') restores snapshot to backup point while keeping tombstoned memory forgotten!
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'L', Text: "L"})
+	m = updated.(Model)
+	if len(m.snap.Tasks) != tasksAtBackup || len(m.snap.Memories) != initialMem {
+		t.Fatalf("expected tasks restored (%d) and tombstoned memory kept forgotten (%d), got tasks=%d memories=%d",
+			tasksAtBackup, initialMem, len(m.snap.Tasks), len(m.snap.Memories))
 	}
 }
