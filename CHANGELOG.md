@@ -4,6 +4,111 @@ All notable changes to **Agenda** (`gosuda/dsquid-agent`) are documented in this
 file. Release readiness remains governed by [verification](docs/verification.md)
 (`PROD-015`).
 
+## [v0.2.0] - 2026-12-27 (Portability, Zero-Reason RSVP, Watermarked Restore & Drag-Free Parity Pre-Release)
+
+Pre-release advancing Agenda from foundational `v0.1.0` to full cross-surface
+parity across the Go Store, headless CLI, Bubble Tea TUI, native Gio desktop
+GUI, and React/Vite/Park UI/Valibot Web client: zero-reason attendee RSVP,
+AEAD-authenticated watermarked backup rehearsal and live restoration, headless
+owner-only (`0600`) departure archive and `.ics` CLI exports, hardened store
+mutation preconditions and intervals, no-shame task `Pause` and `Drop`,
+drag-free schedule rescheduling across 4 *Plans* views, and complete 19-route
+Web host API coverage.
+
+### Release gate status (`PROD-015`)
+
+- **Verified in automated suites**: Specification contract & CI workflow checks
+  (`scripts/check_specs.py`, `scripts/check_ci_workflow.py --self-test`, `ruff`,
+  `pyright`), Go race-detector & binary suites (`CGO_ENABLED=1 go test -count=1
+  -race ./...` across all 19 Go packages plus `./cmd/agenda`,
+  `./cmd/agenda-tui`, and `./cmd/agenda-gui` builds), and Web Vitest +
+  TypeScript/Vite production builds (`13/13` Vitest tests).
+- **Open pre-GA release gates**: Physical Android companion hardware execution,
+  live third-party Google Calendar OAuth credentials, and compensated human
+  co-design studies ([verification](docs/verification.md)). No clinical efficacy
+  is claimed (`MND-017`).
+
+### Added & hardened since `v0.1.0`
+
+- **Zero-reason Attendee RSVP & Google Calendar outbox staging** (`CAL-007`,
+  `CAL-008`, `PRV-006`):
+  - Closed `event.rsvp` v1 envelope schema accepting `accepted`, `tentative`, or
+    `declined` without reason or comment fields so declining an invitation never
+    requires or fabricates a personal or health justification.
+  - Refuses moving foreign-organized external appointments (`authority_denied`),
+    keeps native calendar RSVPs free of implicit outgoing email, queues
+    `google_calendar.rsvp` outbox effects on provider-synced invitations, and
+    wires attendee RSVP controls across TUI (`y`), Gio GUI (`Cycle RSVP (0
+    Reason)`), and Web (`Attendee RSVP` selector).
+- **AEAD-authenticated watermarked encrypted backup verification & restore**
+  (`PRV-017`, `ARC-011`):
+  - Binds canonical outer backup metadata (`BackupID`, `OwnerEpoch`,
+    `ErasureWatermark`, `ExpiresAt`) as AES-256-GCM AAD so tampered headers,
+    retired epochs, expired snapshots, and pre-erasure backups fail closed and
+    remain quarantined.
+  - Separates side-effect-free read-only verification rehearsal (`POST
+    /api/v1/backups/verify`, `VerifyManagedBackupPreview`) from live
+    transactional restoration (`POST /api/v1/backups/restore`,
+    `RestoreManagedBackup`), preserving erasure fences and tombstones, `.ics`
+    duplicate fingerprints and undo batches, and device `quiet_policy` while
+    quarantining pending outbox writes and surfacing structured quarantine
+    reasons across TUI (`B` / `L`), Gio GUI, and Web.
+- **Headless `0600` CLI portability exports & complete departure archives**
+  (`PROD-006`, `CAL-018`, `PRV-013`, `PRV-019`):
+  - Added `-export-archive <path>`, `-export-ics <path>`, and `-busy-only` flags
+    to `cmd/agenda` to write atomic owner-only (`0600`) `agenda-archive-v1` JSON
+    departure archives (excluding live tokens/secrets) and sanitized RFC 5545
+    `Busy` `.ics` schedules without binding a network port or implicitly seeding
+    empty vaults unless `-seed-demo` is explicitly passed.
+- **Store mutation precondition, interval & restart-durability hardening**
+  (`API-002`, `CAL-003`, `PROD-001`, `PROD-014`, `NOT-010`, `NOT-011`):
+  - Enforced `domain.ValidateEventInterval` and closed enum validation on
+    `event.create`, `event.move`, and `block.create`, plus optimistic `absent`
+    vs. `revision` concurrency preconditions on `checkpoint.save`,
+    `artifact.save`, `memory.save`, and `priority.reject`.
+  - Preserved omitted checkpoint fields and cited `G1` research brief provenance
+    (`Citations`, `UnresolvedQuestions`, `Assumptions`, `SourceChanged`,
+    `OriginThreadID`, and `Involvement`) across partial revisioned updates,
+    persisted encrypted `quiet_policy` across SQLite restarts, and serialized
+    shared-DB `bundle_revision` allocation under `BEGIN IMMEDIATE`.
+- **No-shame task lifecycle, drag-free *Plans* views & complete 19-route Web API
+  parity** (`DOM-004`, `DOM-006`, `PROD-008`, `PRV-002`, `PRV-009`, `UX-002`,
+  `UX-005`):
+  - Delivered explicit task `Pause` (`task.pause`) and `Drop (0 Penalty)`
+    (`task.drop`, restorable anytime via `task.restore`), drag-free `-15m` /
+    `+15m` schedule block shifting (`block.move` preserving `Z` and `±HH:MM`
+    offsets while keeping pinned preparation and protected recovery buffers
+    anchored), `+ 30m Protected Recovery` creation, work-block unscheduling
+    (`block.delete` leaving tasks and deadlines intact), 4-mode *Plans* views
+    (`List`, instant-ordered `Day` timeline, `Week` horizon, and `Month`
+    overview) with active-only deadline counts, and explicit user-authored
+    accommodation memory saving/forgetting across TUI, Gio GUI, and Web.
+  - Wired `fetchCapabilities`, `fetchTimeline`, `exportPortableArchive`,
+    `fetchPlugins`, and `fetchDiagnostics` in `AgendaHostClient`, completing
+    Bearer-authenticated Web pairing across all 19 `/api/v1/*` routes alongside
+    offline standalone Manual Core fallback.
+
+### `v0.2.0` CLI & surface quick-reference updates
+
+- **Headless `0600` departure archive & sanitized `Busy` `.ics` export**
+  (`cmd/agenda`):
+  ```sh
+  go build -o agenda ./cmd/agenda
+  ./agenda -db agenda.sqlite \
+    -export-archive departure-archive.json \
+    -export-ics busy-schedule.ics \
+    -busy-only
+  ```
+- **Expanded `cmd/agenda-tui` keyboard controls**: `P` pauses an active task and
+  `D` drops a task with zero penalty (`x` / `Enter` restores or completes); `-`
+  / `+` shift flexible schedule blocks by 15 minutes without moving pinned or
+  protected buffers; `N` adds a 30-minute protected recovery buffer; `U`
+  unschedules a work block without deleting its task; `v` switches *Plans*
+  between `List`, `Day`, `Week`, and `Month`; `G` transitions goals without
+  streak penalties; `y` cycles zero-reason attendee RSVP; `M` / `F` save or
+  forget explicit accommodation memories; `B` / `L` run read-only watermarked
+  backup verification or live quarantined backup restoration.
+
 ## [v0.1.0] - 2026-12-26 (Initial Foundational Pre-Release)
 
 Initial full-stack foundational pre-release implementing Agenda's
