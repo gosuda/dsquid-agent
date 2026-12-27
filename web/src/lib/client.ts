@@ -501,6 +501,18 @@ export class AgendaHostClient {
     return (await res.json()) as HostManagedBackupWire;
   }
 
+  private async extractErrorReason(res: Response, fallbackPrefix: string): Promise<string> {
+    try {
+      const body = (await res.json()) as { error?: { code?: string; message?: string } };
+      if (body?.error?.message) {
+        return body.error.code ? `${body.error.code}: ${body.error.message}` : body.error.message;
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    return `${fallbackPrefix} returned HTTP ${res.status}`;
+  }
+
   async verifyManagedBackup(backup: HostManagedBackupWire): Promise<HostBackupRestoreReceiptWire> {
     const res = await fetch(`${this.baseUrl}/api/v1/backups/verify`, {
       method: 'POST',
@@ -508,7 +520,7 @@ export class AgendaHostClient {
       body: JSON.stringify(backup),
     });
     if (!res.ok) {
-      throw new Error(`Managed backup verification returned HTTP ${res.status}`);
+      throw new Error(await this.extractErrorReason(res, 'Managed backup verification'));
     }
     return (await res.json()) as HostBackupRestoreReceiptWire;
   }
@@ -520,7 +532,7 @@ export class AgendaHostClient {
       body: JSON.stringify(backup),
     });
     if (!res.ok) {
-      throw new Error(`Managed backup restore returned HTTP ${res.status}`);
+      throw new Error(await this.extractErrorReason(res, 'Managed backup restore'));
     }
     return (await res.json()) as HostBackupRestoreReceiptWire;
   }

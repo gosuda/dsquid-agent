@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { App, shiftRfc3339PreservingOffset } from './App';
+import { App, buildLocalTimeline, shiftRfc3339PreservingOffset } from './App';
 import { validateLocalHostBaseUrl } from './lib/client';
 import {
   CommandEnvelopeSchema,
@@ -710,12 +710,81 @@ describe('Agenda Web Neurodivergent Ergonomics & Wire Contracts', () => {
     );
     expect(rep.outcome).toBe('rejected');
     expect(rep.error?.code).toBe('authority_denied');
+
+    // Structured quarantine reason from HTTP 409 /api/v1/backups/restore MUST be preserved
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 'state_conflict',
+            message: 'backup predates current erasure watermark and remains quarantined',
+          },
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await expect(
+      client.restoreManagedBackup({
+        backup_id: 'bkp-stale',
+        owner_epoch: 1,
+        erasure_watermark: 1,
+        created_at: '2026-12-26T00:00:00Z',
+        expires_at: '2027-01-09T00:00:00Z',
+        encrypted_snapshot: 'YWdlbmRh',
+      }),
+    ).rejects.toThrow('state_conflict: backup predates current erasure watermark and remains quarantined');
   });
 
   it('supports no-shame task Pause/Drop/Restore, preserves RFC3339 offsets on drag-free block shifts, switches List/Day/Week/Month views, and saves explicit accommodation memories (UX-002, UX-005, PRV-002)', () => {
     expect(shiftRfc3339PreservingOffset('2026-12-25T10:00:00+09:00', 15)).toBe('2026-12-25T10:15:00+09:00');
     expect(shiftRfc3339PreservingOffset('2026-12-25T00:05:00+09:00', -15)).toBe('2026-12-24T23:50:00+09:00');
     expect(shiftRfc3339PreservingOffset('2026-12-25T10:00:00Z', 30)).toBe('2026-12-25T10:30:00Z');
+
+    // Mixed-offset timeline sorting: all_day deadline first, then 10:00+09:00 (01:00Z) BEFORE 06:00Z (15:00+09:00)!
+    const mixed = buildLocalTimeline(
+      [
+        {
+          id: '40000000-0000-4000-8000-000000000055',
+          revision: 0,
+          calendar_id: 'cal-utc',
+          title: 'Afternoon UTC Sync',
+          start_at: '2026-12-25T06:00:00Z',
+          end_at: '2026-12-25T07:00:00Z',
+          zone: 'UTC',
+          availability: 'busy',
+          visibility: 'default',
+          organizer_self: true,
+          source: 'native',
+          source_state: 'native_confirmed',
+        },
+      ],
+      [
+        {
+          id: '50000000-0000-4000-8000-000000000055',
+          revision: 0,
+          title: 'Morning Seoul Work Block',
+          role: 'work',
+          start_at: '2026-12-25T10:00:00+09:00',
+          end_at: '2026-12-25T11:00:00+09:00',
+          zone: 'Asia/Seoul',
+          flexible: true,
+          pinned: false,
+          protected: false,
+        },
+      ],
+      [
+        {
+          id: '30000000-0000-4000-8000-000000000055',
+          revision: 0,
+          title: 'Active Deadline Task',
+          state: 'ready',
+          deadline: { kind: 'date', date: '2026-12-25' },
+          archived: false,
+        },
+      ],
+      false,
+    );
+    expect(mixed.map((e) => e.kind)).toEqual(['task_deadline', 'time_block', 'appointment']);
 
     render(<App />);
 

@@ -278,7 +278,7 @@ export function shiftRfc3339PreservingOffset(iso: string, deltaMinutes: number):
   return `${y}-${m}-${d}T${hh}:${mm}:${ss}${suffix}`;
 }
 
-function buildLocalTimeline(
+export function buildLocalTimeline(
   events: CalendarEventRecord[],
   blocks: TimeBlockRecord[],
   tasks: TaskRecord[],
@@ -348,7 +348,17 @@ function buildLocalTimeline(
       editable_by_owner: false,
     });
   }
-  return entries.sort((a, b) => (a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0));
+  return entries.sort((a, b) => {
+    if (a.all_day !== b.all_day) {
+      return a.all_day ? -1 : 1;
+    }
+    const ta = Date.parse(a.start_at);
+    const tb = Date.parse(b.start_at);
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+      return ta - tb;
+    }
+    return a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0;
+  });
 }
 
 export function App(): React.JSX.Element {
@@ -1787,9 +1797,9 @@ export function App(): React.JSX.Element {
         `Restored watermarked backup ${rcpt.backup_id} on Go host (pending outbox quarantined: ${rcpt.quarantined_outbox_count} · erasure fences preserved · PRV-017).`,
       );
     } catch (err) {
-      setStatusMessage(
-        `Live backup restore refused (${err instanceof Error ? err.message : 'quarantined'}) — active store unchanged.`,
-      );
+      const reason = err instanceof Error ? err.message : 'quarantined';
+      setBackupReceipt(`Watermarked Backup Restore Quarantined — ${reason} (PRV-017)`);
+      setStatusMessage(`Live backup restore refused (${reason}) — active store unchanged.`);
     }
   }
 
@@ -2391,13 +2401,15 @@ export function App(): React.JSX.Element {
                     </li>
                   ))}
 
-                  {blocks.map((blk) => (
+                  {blocks.map((blk) => {
+                    const isProtected = blk.protected || blk.role === 'recovery';
+                    return (
                     <li key={blk.id} className="ag-list-item">
                       <div>
                         <span
-                          className={`ag-badge ${blk.protected ? 'ag-badge-protected' : ''}`}
+                          className={`ag-badge ${isProtected ? 'ag-badge-protected' : ''}`}
                         >
-                          {blk.role.toUpperCase()} {blk.protected ? '· Protected' : blk.pinned ? '· Pinned' : '· Flexible'}
+                          {blk.role.toUpperCase()} {isProtected ? '· Protected' : blk.pinned ? '· Pinned' : '· Flexible'}
                         </span>
                         <div style={{ marginTop: 6, fontWeight: 600 }}>
                           {blk.start_at.slice(11, 16)}–{blk.end_at.slice(11, 16)} · {blk.title}
@@ -2413,7 +2425,8 @@ export function App(): React.JSX.Element {
                         </button>
                       )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               </section>
             </div>
@@ -2746,7 +2759,7 @@ export function App(): React.JSX.Element {
                           <td>
                             <div className="ag-controls-row">
                               <span className="ag-badge">
-                                {b.protected ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}
+                                {b.protected || b.role === 'recovery' ? 'Protected recovery' : b.pinned ? 'Pinned buffer' : 'Owned flexible'}
                               </span>
                               <button
                                 type="button"
@@ -2876,7 +2889,7 @@ export function App(): React.JSX.Element {
                   <div className="ag-callout" style={{ marginTop: 10 }}>
                     <p style={{ margin: 0, fontWeight: 600 }}>
                       Active commitments across December 2026: {events.length} appointment(s), {blocks.length} owned block(s) ({blocks.filter((b) => b.protected || b.role === 'recovery').length} protected recovery), and{' '}
-                      {tasks.filter((t) => !t.archived && t.deadline?.date).length} distinct deadline(s).
+                      {tasks.filter((t) => !t.archived && t.state !== 'done' && t.state !== 'dropped' && t.deadline?.date).length} distinct deadline(s).
                     </p>
                     <p className="ag-muted" style={{ margin: '8px 0 12px' }}>
                       Goal review dates ({goals.map((g) => g.review_date ?? 'unscheduled').join(', ')}) stay separate from hard deadlines so reflection never looks overdue.
